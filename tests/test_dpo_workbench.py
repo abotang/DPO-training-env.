@@ -295,6 +295,23 @@ class WorkbenchProviderTests(unittest.TestCase):
         self.assertEqual(result["metadata"]["usage"]["total_tokens"], 19)
         self.assertNotIn("test-secret-never-export", json.dumps(result))
 
+    def test_structured_role_request_requires_json_object(self):
+        opener = self.fake_opener({
+            "choices": [{"message": {"content": '{"version":1,"core_airspace":null}'},
+                         "finish_reason": "stop"}],
+        })
+        with patch("dpo_workbench.providers.urllib.request.build_opener", return_value=opener):
+            result = generate_response(self.provider(), '{"situation":{}}', "联合指挥 JSON", json_output=True)
+        body = json.loads(opener.open.call_args.args[0].data.decode("utf-8"))
+        self.assertEqual(body["response_format"], {"type": "json_object"})
+        self.assertTrue(result["metadata"]["json_output"])
+        invalid = self.fake_opener({
+            "choices": [{"message": {"content": "不是 JSON"}, "finish_reason": "stop"}],
+        })
+        with patch("dpo_workbench.providers.urllib.request.build_opener", return_value=invalid):
+            with self.assertRaisesRegex(ProviderError, "JSON"):
+                generate_response(self.provider(), '{}', "联合指挥 JSON", json_output=True)
+
     def test_provider_error_does_not_echo_response_body_or_credentials(self):
         opener = MagicMock()
         opener.open.side_effect = urllib.error.HTTPError(

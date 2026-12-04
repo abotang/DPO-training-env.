@@ -40,12 +40,13 @@ class ScenarioStoreTests(unittest.TestCase):
 
     def test_default_templates_are_seeded_once_and_persist_edits(self):
         templates = self.store.list_templates()
-        self.assertEqual([row["name"] for row in templates], ["初始阶段", "中间阶段", "后续阶段"])
+        self.assertEqual([row["name"] for row in templates], ["初始阶段", "中间阶段", "后续阶段", "联合指挥 · 初始 JSON"])
         self.assertTrue(all(row["system_prompt"] == DEFAULT_SYSTEM for row in templates))
-        self.assertTrue(all(row["instruction"] == DEFAULT_INSTRUCTION for row in templates))
+        self.assertTrue(all(row["instruction"] == DEFAULT_INSTRUCTION for row in templates[:3]))
+        self.assertIn("JSON", templates[3]["instruction"])
         updated = self.store.save_template({"id": "phase_initial", "name": "开始检查"})["template"]
         reopened = ScenarioStore(self.folder)
-        self.assertEqual(len(reopened.list_templates()), 3)
+        self.assertEqual(len(reopened.list_templates()), 4)
         self.assertEqual(reopened.list_templates()[0]["name"], "开始检查")
         self.assertEqual(updated["version"], 2)
 
@@ -181,13 +182,13 @@ class ScenarioStoreTests(unittest.TestCase):
         for detail in details:
             self.pair(detail["case"]["id"])
         rows = self.store._paired_rows()
-        self.assertEqual(len({row["prompt_hash"] for row in rows}), 3)
+        self.assertEqual(len({row["prompt_hash"] for row in rows}), len(details))
         self.assertEqual({row["split_hash"] for row in rows}, {hashlib.sha256(snapshot["generalization_group"].encode()).hexdigest()})
         audits = self.store.export(format="audit", eval_ratio=.3)
         self.assertEqual(len({row["split"] for row in audits}), 1)
         self.assertEqual({row["context"]["snapshot_id"] for row in audits}, {snapshot["id"]})
-        self.assertIn(len(self.store.export(split="train", eval_ratio=.3)), (0, 3))
-        self.assertIn(len(self.store.export(split="eval", eval_ratio=.3)), (0, 3))
+        self.assertIn(len(self.store.export(split="train", eval_ratio=.3)), (0, len(details)))
+        self.assertIn(len(self.store.export(split="eval", eval_ratio=.3)), (0, len(details)))
 
     def test_all_times_of_same_scenario_share_one_group_and_split(self):
         first = self.snapshot()

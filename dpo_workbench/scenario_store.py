@@ -7,7 +7,8 @@ import json
 import math
 import re
 
-from .store import Store, ValidationError, now, text_field, uid
+from .store import Store, ValidationError, now, normalized, prompt_key, text_field, uid
+from .visibility import sanitize_situation
 
 
 MAX_SNAPSHOT_CHARS = 1024 * 1024
@@ -22,6 +23,11 @@ DEFAULT_SYSTEM = (
 DEFAULT_INSTRUCTION = (
     "请按“态势解读、方案、依据”三部分回答：概括可迁移的相对关系、分布、资源状态与任务约束，"
     "再给出本阶段方案，并简要说明其对应的输入证据。不要将某组固定坐标或实体名称作为通用规则，信息不足时明确指出。"
+)
+DEMO_JOINT_INITIAL_INSTRUCTION = (
+    "请根据当前蓝方可见的游戏态势规划开局联合指挥方案：概括可迁移的相对部署关系、"
+    "给出核心空域及各军种任务意图。坐标仅用于本次区域定位，优先依据已探测目标、己方资源和阶段约束。"
+    "严格按系统提示词的字段要求返回一个 JSON 对象，不编造未探测目标。"
 )
 DEFAULT_MIDDLEWARE = {
     "ws_url": "ws://127.0.0.1:8050/ws",
@@ -82,6 +88,7 @@ def _group_hash(group):
 class ScenarioStore(Store):
     def __init__(self, data_dir):
         super().__init__(data_dir)
+        visibility_changed = False
         with self.connect() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS snapshots (
@@ -104,12 +111,52 @@ class ScenarioStore(Store):
                     instruction TEXT NOT NULL, split_hash TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS demo_trace_imports (
+                    session_id TEXT NOT NULL, call_id TEXT NOT NULL,
+                    case_id TEXT NOT NULL REFERENCES cases(id),
+                    candidate_id TEXT NOT NULL REFERENCES candidates(id),
+                    PRIMARY KEY (session_id,call_id)
+                );
                 CREATE INDEX IF NOT EXISTS contexts_snapshot ON case_context(snapshot_id);
             """)
             db.execute("BEGIN IMMEDIATE")
             columns = {row["name"] for row in db.execute("PRAGMA table_info(snapshots)")}
             if "generalization_group" not in columns:
                 db.execute("ALTER TABLE snapshots ADD COLUMN generalization_group TEXT NOT NULL DEFAULT ''")
+            # Earlier versions stored the entire Mozi WS frame, including the
+            # red-side inventory. Replace those rows before serving any read.
+            # IDs stay stable so existing case_context links remain valid.
+            rows = db.execute("SELECT id,scenario_name,scenario_id,scenario_time,situation,digest FROM snapshots ORDER BY rowid").fetchall()
+            projected = []
+            for row in rows:
+                visible = sanitize_situation(json.loads(row["situation"]))
+                packed = json.dumps(visible, ensure_ascii=False, sort_keys=True,
+                                    separators=(",", ":"), allow_nan=False)
+                canonical = json.dumps({"scenario_name": row["scenario_name"],
+                                        "scenario_id": row["scenario_id"],
+                                        "scenario_time": row["scenario_time"],
+                                        "situation": visible}, ensure_ascii=False,
+                                       sort_keys=True, separators=(",", ":"), allow_nan=False)
+                digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+                projected.append((row, packed, digest))
+                visibility_changed |= packed != row["situation"] or digest != row["digest"]
+            if visibility_changed:
+                keepers = {}
+                for row, _packed, digest in projected:
+                    if digest in keepers:
+                        db.execute("UPDATE case_context SET snapshot_id=? WHERE snapshot_id=?",
+                                   (keepers[digest], row["id"]))
+                        db.execute("DELETE FROM snapshots WHERE id=?", (row["id"],))
+                    else:
+                        keepers[digest] = row["id"]
+                for row, _packed, digest in projected:
+                    if keepers[digest] == row["id"]:
+                        db.execute("UPDATE snapshots SET digest=? WHERE id=?",
+                                   ("visibility_tmp:" + row["id"], row["id"]))
+                for row, packed, digest in projected:
+                    if keepers[digest] == row["id"]:
+                        db.execute("UPDATE snapshots SET situation=?,digest=? WHERE id=?",
+                                   (packed, digest, row["id"]))
             for snapshot in db.execute("SELECT id,scenario_name,scenario_id,digest,generalization_group FROM snapshots").fetchall():
                 group = snapshot["generalization_group"] or _default_group(snapshot["scenario_name"], snapshot["scenario_id"], snapshot["digest"])
                 if not snapshot["generalization_group"]:
@@ -123,6 +170,14 @@ class ScenarioStore(Store):
                     WHERE id=? AND version=1 AND system_prompt=? AND instruction=?""", (
                         DEFAULT_SYSTEM, DEFAULT_INSTRUCTION, now(), identifier, LEGACY_DEFAULT_SYSTEM, LEGACY_DEFAULT_INSTRUCTION,
                     ))
+            db.execute("INSERT OR IGNORE INTO phase_templates VALUES (?,?,?,?,?,?)", (
+                "demo_joint_initial", "联合指挥 · 初始 JSON", DEFAULT_SYSTEM,
+                DEMO_JOINT_INITIAL_INSTRUCTION, 1, now()))
+        if visibility_changed:
+            # Rebuild pages so deleted red-side JSON is not left in free pages.
+            with self.connect() as db:
+                db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                db.execute("VACUUM")
 
     @staticmethod
     def _snapshot(row):
@@ -136,6 +191,7 @@ class ScenarioStore(Store):
         situation = data.get("situation")
         if not isinstance(situation, dict) or not situation:
             raise ValidationError("态势内容必须是非空 JSON 对象")
+        situation = sanitize_situation(situation)
         try:
             packed = json.dumps(situation, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
         except (TypeError, ValueError, RecursionError):
@@ -216,6 +272,55 @@ class ScenarioStore(Store):
         with self.connect() as db:
             return {"snapshot": self._snapshot(self._find(db, "snapshots", identifier))}
 
+    def import_demo_trace_items(self, items):
+        """Idempotently attach actual demo calls to cases with the same input."""
+        if not isinstance(items, list) or len(items) > 500:
+            raise ValidationError("演示日志单次最多导入 500 条记录")
+        imported = new_cases = already_imported = duplicate_answers = 0
+        case_ids = []
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            for item in items:
+                if (not isinstance(item, dict) or not isinstance(item.get("candidates"), list)
+                        or len(item["candidates"]) != 1):
+                    raise ValidationError("演示日志记录格式错误")
+                candidate = item["candidates"][0]
+                metadata = candidate.get("metadata") if isinstance(candidate, dict) else None
+                session_id = metadata.get("session_id") if isinstance(metadata, dict) else None
+                call_id = metadata.get("call_id") if isinstance(metadata, dict) else None
+                if not isinstance(session_id, str) or not isinstance(call_id, str):
+                    raise ValidationError("演示日志缺少调用标识")
+                if db.execute("SELECT 1 FROM demo_trace_imports WHERE session_id=? AND call_id=?",
+                              (session_id, call_id)).fetchone():
+                    already_imported += 1
+                    continue
+                system = text_field(item.get("system_prompt", ""), "系统提示词", 40000)
+                prompt = text_field(item.get("prompt", ""), "初始输入", required=True)
+                digest = prompt_key(system, prompt)
+                existing = db.execute("SELECT id FROM cases WHERE prompt_hash=? AND system_prompt=? AND prompt=? LIMIT 1",
+                                      (digest, system, prompt)).fetchone()
+                if existing:
+                    case_id = existing["id"]
+                else:
+                    case_id = self._insert_case(db, item)
+                    new_cases += 1
+                answer = text_field(candidate.get("content", ""), "候选回答", required=True)
+                duplicate = db.execute("SELECT id,content FROM candidates WHERE case_id=?", (case_id,)).fetchall()
+                same = next((row for row in duplicate if normalized(row["content"]) == normalized(answer)), None)
+                if same:
+                    candidate_id = same["id"]
+                    duplicate_answers += 1
+                else:
+                    candidate_id = self._insert_candidate(db, case_id, candidate)
+                    imported += 1
+                db.execute("INSERT INTO demo_trace_imports VALUES (?,?,?,?)",
+                           (session_id, call_id, case_id, candidate_id))
+                if case_id not in case_ids:
+                    case_ids.append(case_id)
+        return {"imported": imported, "new_cases": new_cases,
+                "already_imported": already_imported,
+                "duplicate_answers": duplicate_answers, "case_ids": case_ids}
+
     def list_templates(self):
         with self.connect() as db:
             return [dict(row) for row in db.execute("SELECT * FROM phase_templates ORDER BY rowid")]
@@ -270,6 +375,41 @@ class ScenarioStore(Store):
                 "phase_name": template["name"], "scenario_time": snapshot["scenario_time"],
                 "generalization_group": snapshot["generalization_group"],
             })
+        return self.get_case(case_id)
+
+    def create_demo_joint_case(self, snapshot_id, template_id, instruction,
+                               system_prompt, prompt, title="", tags=None):
+        """Freeze the demo planner's actual joint model messages with a snapshot."""
+        system = text_field(system_prompt, "联合指挥系统提示词", 40000, True)
+        user = text_field(prompt, "联合指挥 JSON 输入", MAX_PROMPT_CHARS, True)
+        requirement = text_field(instruction, "本次任务要求", 40000, True)
+        if not isinstance(snapshot_id, str) or not isinstance(template_id, str):
+            raise ValidationError("请选择态势快照和阶段模板")
+        if tags is None:
+            tags = []
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            snapshot = self._snapshot(self._find(db, "snapshots", snapshot_id))
+            template = dict(self._find(db, "phase_templates", template_id))
+            name = title or f"{snapshot['scenario_name']} · {snapshot['scenario_time']} · 联合指挥"
+            digest = prompt_key(system, user)
+            previous = db.execute("""SELECT c.id FROM cases c JOIN case_context x ON x.case_id=c.id
+                WHERE c.prompt_hash=? AND c.system_prompt=? AND c.prompt=? AND x.snapshot_id=? LIMIT 1""",
+                (digest, system, user, snapshot_id)).fetchone()
+            if previous:
+                case_id = previous["id"]
+            else:
+                case_id = self._insert_case(db, {"title": name[:160], "prompt": user,
+                    "system_prompt": system, "tags": ["角色:joint", "演示协议", *tags]})
+                db.execute("INSERT INTO case_context VALUES (?,?,?,?,?,?,?)", (
+                    case_id, snapshot_id, template_id, template["version"], template["name"],
+                    requirement, _group_hash(snapshot["generalization_group"]),
+                ))
+                self._audit(db, case_id, "demo_joint_context_frozen", {
+                    "snapshot_id": snapshot_id, "template_id": template_id,
+                    "template_version": template["version"],
+                    "scenario_time": snapshot["scenario_time"],
+                })
         return self.get_case(case_id)
 
     @staticmethod

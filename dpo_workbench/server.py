@@ -15,8 +15,13 @@ from .providers import GenerationManager
 from .store import NotFound, ValidationError
 from .scenario_store import ScenarioStore as Store
 from .middleware import capture_situation, capture_initial_situation
+from .review_map import build_review_map
+from .demo_trace import scan_demo_trace
+from .demo_bridge import build_demo_joint_input
 
 WEB_DIR = Path(__file__).parent / "web"
+DEFAULT_DEMO_TRACE = Path.home() / "Desktop" / "wyp模型演示" / "runs" / "agent_monitor" / "events.jsonl"
+DEFAULT_DEMO_ROOT = Path.home() / "Desktop" / "wyp模型演示"
 MAX_BODY = 8 * 1024 * 1024
 
 
@@ -106,10 +111,13 @@ class Handler(BaseHTTPRequestHandler):
         query = parse_qs(urlsplit(self.path).query)
         store = self.server.store
         if method == "GET":
-            assets = {"/": ("index.html", "text/html; charset=utf-8"), "/index.html": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", "text/javascript; charset=utf-8"), "/style.css": ("style.css", "text/css; charset=utf-8")}
+            assets = {"/": ("index.html", "text/html; charset=utf-8"), "/index.html": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", "text/javascript; charset=utf-8"), "/review.js": ("review.js", "text/javascript; charset=utf-8"), "/style.css": ("style.css", "text/css; charset=utf-8")}
             if path in assets:
                 name, mime = assets[path]
                 return self._send((WEB_DIR / name).read_bytes(), mime=mime)
+            if path == "/mozi-overlay.js":
+                return self._send((Path(__file__).parent / "mozi_overlay.js").read_bytes(),
+                                  mime="text/javascript; charset=utf-8")
             if path == "/api/bootstrap":
                 return self._send({"csrf_token": self.server.csrf_token, "stats": store.stats(), "providers": store.list_providers(), "cases": store.list_cases(), "snapshots": store.list_snapshots(), "templates": store.list_templates(), "middleware": store.get_middleware_config()})
             if path == "/api/snapshots":
@@ -135,6 +143,34 @@ class Handler(BaseHTTPRequestHandler):
             match = re.fullmatch(r"/api/cases/([A-Za-z0-9_-]+)", path)
             if match:
                 return self._send(store.get_case(match[1]))
+            match = re.fullmatch(r"/api/cases/([A-Za-z0-9_-]+)/preview/([A-Za-z0-9_-]+)", path)
+            if match:
+                detail = store.get_case(match[1])
+                candidate = next((item for item in detail["candidates"] if item["id"] == match[2]), None)
+                if candidate is None:
+                    raise NotFound("候选回答不存在")
+                situation = {}
+                context = detail.get("context")
+                if context and context.get("snapshot_id"):
+                    situation = store.get_snapshot(context["snapshot_id"])["snapshot"]["situation"]
+                else:
+                    try:
+                        prompt = json.loads(detail["case"]["prompt"])
+                        if isinstance(prompt, dict):
+                            if isinstance(prompt.get("situation"), dict):
+                                situation = prompt["situation"]
+                            elif isinstance(prompt.get("own_units"), list):
+                                units = {"own": prompt["own_units"]}
+                                friendly = prompt.get("friendly_context")
+                                if isinstance(friendly, dict):
+                                    units.update({key: value for key, value in friendly.items()
+                                                  if isinstance(value, list)})
+                                situation = {"units": units, "contacts": prompt.get("contacts", {})}
+                            else:
+                                situation = prompt
+                    except ValueError:
+                        pass
+                return self._send(build_review_map(candidate["content"], situation))
             match = re.fullmatch(r"/api/snapshots/([A-Za-z0-9_-]+)", path)
             if match:
                 return self._send(store.get_snapshot(match[1]))
@@ -162,8 +198,29 @@ class Handler(BaseHTTPRequestHandler):
                 if "generalization_group" in data:
                     snapshot["generalization_group"] = data["generalization_group"]
                 return self._send(store.add_snapshot(snapshot), 201)
+            match = re.fullmatch(r"/api/snapshots/([A-Za-z0-9_-]+)/demo-joint-case", path)
+            if match:
+                snapshot = store.get_snapshot(match[1])["snapshot"]
+                instruction = data.get("instruction", "")
+                built = build_demo_joint_input(snapshot, DEFAULT_DEMO_ROOT, instruction,
+                    api_base=store.get_middleware_config()["api_base"], timeout=90)
+                messages = built["prompt"]
+                return self._send(store.create_demo_joint_case(
+                    match[1], data.get("template_id"), instruction,
+                    built["system_prompt"], messages[1]["content"],
+                    title=data.get("title", ""), tags=data.get("tags", [])), 201)
             if path == "/api/import":
                 return self._send(store.import_items(data.get("items")), 201)
+            if path == "/api/import/demo-trace":
+                from_end = data.get("from_end", True)
+                if not isinstance(from_end, bool):
+                    raise ValidationError("from_end 必须是布尔值")
+                scanned = scan_demo_trace(DEFAULT_DEMO_TRACE, from_end=from_end)
+                imported = store.import_demo_trace_items(scanned["items"])
+                return self._send({**imported, "skipped": scanned["skipped"],
+                                   "truncated": scanned["truncated"],
+                                   "scanned_events": scanned["scanned_events"],
+                                   "latest_case_id": imported["case_ids"][-1] if imported["case_ids"] else ""}, 201)
             if path == "/api/providers":
                 provider = store.save_provider(data)
                 return self._send({"providers": store.list_providers(), "provider": provider})

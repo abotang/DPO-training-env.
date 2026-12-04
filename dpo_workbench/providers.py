@@ -117,7 +117,7 @@ def _http_error(status: int) -> str:
 
 
 def generate_response(provider: dict[str, Any], prompt: str,
-                      system_prompt: str = "") -> dict[str, Any]:
+                      system_prompt: str = "", *, json_output: bool = False) -> dict[str, Any]:
     """Generate one complete text response, without retries or disk writes."""
     config = _configuration(provider)
     if not isinstance(prompt, str) or not prompt.strip() or not isinstance(system_prompt, str):
@@ -131,6 +131,8 @@ def generate_response(provider: dict[str, Any], prompt: str,
         "temperature": config["temperature"], "max_tokens": config["max_tokens"],
         "stream": False,
     }
+    if json_output:
+        body["response_format"] = {"type": "json_object"}
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if config["api_key"]:
         headers["Authorization"] = "Bearer " + config["api_key"]
@@ -168,6 +170,13 @@ def generate_response(provider: dict[str, Any], prompt: str,
         raise ProviderError("回答达到输出长度上限，内容可能被截断；请提高最大输出 token 数后重试。")
     if finish_reason == "content_filter":
         raise ProviderError("回答被模型服务过滤，本次结果未保存。")
+    if json_output:
+        try:
+            decision = json.loads(content, parse_constant=lambda _value: (_ for _ in ()).throw(ValueError()))
+        except (ValueError, RecursionError):
+            raise ProviderError("模型回答不是有效 JSON，请检查模型的结构化输出支持。") from None
+        if not isinstance(decision, dict):
+            raise ProviderError("模型回答的顶层必须是 JSON 对象。")
     usage = {}
     raw_usage = payload.get("usage")
     if isinstance(raw_usage, dict):
@@ -183,6 +192,7 @@ def generate_response(provider: dict[str, Any], prompt: str,
         "latency_ms": round((time.monotonic() - started) * 1000), "usage": usage,
         "finish_reason": finish_reason if finish_reason in ("stop", "tool_calls", "function_call") else None,
         "input_sha256": hashlib.sha256((system_prompt + "\0" + prompt).encode("utf-8")).hexdigest(),
+        "json_output": bool(json_output),
     }
     return {"content": content, "model": config["model"], "metadata": metadata}
 
@@ -202,6 +212,8 @@ class GenerationManager:
         case = self.store.get_case(case_id)["case"]
         provider = _configuration(self.store.get_provider(provider_id, include_secret=True))
         prompt, system_prompt = case["prompt"], case.get("system_prompt", "")
+        json_output = any(isinstance(tag, str) and tag.startswith("角色:")
+                          for tag in case.get("tags", []))
         with self._lock:
             if self._closed:
                 raise ValueError("平台正在关闭，不能开始新的采集任务。")
@@ -217,7 +229,7 @@ class GenerationManager:
                 "created_at": _now(), "updated_at": _now(),
             }
         thread = threading.Thread(
-            target=self._run, args=(job_id, provider, prompt, system_prompt),
+            target=self._run, args=(job_id, provider, prompt, system_prompt, json_output),
             name=f"dpo-generate-{job_id[:8]}", daemon=True,
         )
         try:
@@ -234,7 +246,8 @@ class GenerationManager:
                 raise KeyError("采集任务不存在或已过期。")
             return copy.deepcopy(self._jobs[job_id])
 
-    def _run(self, job_id: str, provider: dict[str, Any], prompt: str, system_prompt: str):
+    def _run(self, job_id: str, provider: dict[str, Any], prompt: str,
+             system_prompt: str, json_output: bool):
         with self._lock:
             job = self._jobs[job_id]
             job["status"] = "running"
@@ -249,7 +262,7 @@ class GenerationManager:
                 break
             error = None
             try:
-                result = generate_response(provider, prompt, system_prompt)
+                result = generate_response(provider, prompt, system_prompt, json_output=json_output)
                 result["metadata"]["job_id"] = job_id
                 result["metadata"]["sample_index"] = index + 1
                 self.store.add_candidate(case_id, {

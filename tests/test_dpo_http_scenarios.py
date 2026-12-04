@@ -37,10 +37,10 @@ class ScenarioHTTPTests(unittest.TestCase):
     def test_snapshot_phase_creation_and_template_changes_preserve_history(self):
         status, bootstrap = self.request("/api/bootstrap")
         self.assertEqual(status, 200)
-        self.assertEqual(len(bootstrap["templates"]), 3)
+        self.assertEqual(len(bootstrap["templates"]), 4)
         self.assertEqual(bootstrap["snapshots"], [])
         status, result = self.request("/api/snapshots", {
-            "situation": {"ScenarioName": "NPC shop", "CurrentTime": "2026-12-04 09:05:00", "side": [], "inventory": {"potions": 0}},
+            "situation": {"ScenarioName": "NPC shop", "CurrentTime": "2026-12-04 09:05:00", "player": {"inventory": {"potions": 0}}},
             "start_time": "2026-12-04 09:00:00",
         })
         self.assertEqual(status, 201)
@@ -59,10 +59,11 @@ class ScenarioHTTPTests(unittest.TestCase):
         self.assertEqual(loaded["context"]["phase_name"], "初始阶段")
         self.assertEqual(loaded["context"]["template_version"], 1)
         status, snapshot_loaded = self.request("/api/snapshots/" + snapshot["id"])
-        self.assertEqual(snapshot_loaded["snapshot"]["situation"]["inventory"], {"potions": 0})
+        self.assertEqual(snapshot_loaded["snapshot"]["situation"]["player"]["inventory"], {"potions": 0})
 
     def test_capture_is_explicit_and_stores_observation_bounds(self):
-        captured = {"situation": {"ScenarioName": "Game demo", "side": []}, "scenario_name": "Game demo",
+        captured = {"situation": {"ScenarioName": "Game demo", "side": [
+                    {"id": "blue", "name": "蓝方", "color": "#0000ff", "activeUnits": [], "contacts": []}]}, "scenario_name": "Game demo",
                     "scenario_time": "2026-12-04 09:05:02", "start_time": "2026-12-04 09:00:00",
                     "source": "middleware", "time_source": "rest.after.CurrentTime",
                     "time_before": "2026-12-04 09:05:00", "time_after": "2026-12-04 09:05:02"}
@@ -88,7 +89,7 @@ class ScenarioHTTPTests(unittest.TestCase):
         self.assertEqual(self.server.store.stats()["cases"], 0)
 
     def test_missing_scenario_time_does_not_fall_back_to_wall_clock(self):
-        status, response = self.request("/api/snapshots", {"situation": {"side": []}})
+        status, response = self.request("/api/snapshots", {"situation": {"player": {"inventory": {}}}})
         self.assertEqual(status, 400)
         self.assertIn("想定时间", response["error"])
         self.assertEqual(self.request("/api/snapshots")[1]["snapshots"], [])

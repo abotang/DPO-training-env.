@@ -8,7 +8,7 @@ const state = {
   exportPreview: null, exportPreviewVersion: 0, bootstrapVersion: 0, pendingCandidates: new Set(), pendingPairCases: new Set(),
   view: "capture", snapshots: [], templates: [], middleware: null, snapshot: null,
   snapshotRequestedId: null, snapshotVersion: 0, creatingSnapshotCase: false,
-  capturing: false, initialAnalyzing: false,
+  capturing: false, initialAnalyzing: false, importingDemo: false,
 };
 const labels = { good: "好", bad: "差", neutral: "待定", pending: "待标注" };
 const demoSample = {
@@ -218,6 +218,7 @@ function renderCandidate(candidate, index) {
   source.append(title, node("small", "", `${candidate.source === "manual" ? "手动录入" : "模型采集"} · ${dateLabel(candidate.created_at)}`));
   header.append(source, node("span", `label-badge badge-${candidate.label || "pending"}`, labels[candidate.label] || labels.pending));
   card.append(header, node("pre", "candidate-content", candidate.content));
+  DPOReview.mountPanel(card, { caseId: state.activeId, candidate, fetchPreview: api });
   const footer = node("div", "candidate-footer");
   const actions = node("div", "label-actions");
   actions.setAttribute("aria-label", `评价回答 ${index + 1}`);
@@ -565,7 +566,10 @@ function renderCaptureControls() {
   templateSelect.replaceChildren(new Option("请选择阶段模板", ""));
   for (const template of state.templates) templateSelect.add(new Option(`${template.name} · v${template.version}`, template.id));
   if (state.templates.some(template => template.id === previousTemplate)) templateSelect.value = previousTemplate;
-  else if (state.templates.length) { templateSelect.value = state.templates[0].id; applyPhaseTemplate(); }
+  else if (state.templates.length) {
+    templateSelect.value = state.templates.find(item => item.id === "demo_joint_initial")?.id || state.templates[0].id;
+    applyPhaseTemplate();
+  }
   updatePhaseVersion();
   updateSnapshotCreateButton();
   updateCaptureActionButtons();
@@ -590,12 +594,14 @@ function applyPhaseTemplate() {
 }
 
 function updateCaptureActionButtons() {
-  const pending = state.capturing || state.initialAnalyzing;
+  const pending = state.capturing || state.initialAnalyzing || state.importingDemo;
   $("#capture-now").disabled = pending;
+  $("#import-demo-trace").disabled = pending;
   const configured = Boolean(state.providers.length && $("#initial-provider").value);
   const prompted = Boolean($("#phase-template").value && $("#snapshot-case-form").elements.instruction.value.trim());
   $("#initial-analyze").disabled = pending || !configured || !prompted;
-  $("#initial-analysis-hint").textContent = !configured ? "尚未配置分析模型，请先在右上角“模型配置”中添加接口。" : !prompted ? "请在下方选择阶段模板并填写本次任务提示词。" : "一键分析始终先校验未推演初始态势；校验失败时不会创建样本或请求模型。";
+  $("#initial-analysis-hint").textContent = !configured ? "尚未配置分析模型，请先在右上角“模型配置”中添加接口。" : !prompted ? "请在下方选择阶段模板并填写本次任务提示词。" : "一键分析先校验未推演初始态势，再创建联合指挥 JSON 样本；校验失败不会请求模型。";
+  updateSnapshotCreateButton();
 }
 
 function snapshotCaseBody(form, snapshotId) {
@@ -607,8 +613,23 @@ function snapshotCaseBody(form, snapshotId) {
   return body;
 }
 
+function demoJointCaseBody(form) {
+  const body = {
+    template_id: $("#phase-template").value,
+    instruction: form.elements.instruction.value.trim(),
+  };
+  const title = form.elements.title.value.trim();
+  const tags = form.elements.tags.value.split(/[,，]/).map(tag => tag.trim()).filter(Boolean);
+  if (title) body.title = title;
+  if (tags.length) body.tags = tags;
+  return body;
+}
+
 function updateSnapshotCreateButton() {
-  $("#create-from-snapshot").disabled = state.creatingSnapshotCase || !state.snapshot || state.snapshotRequestedId !== state.snapshot.id || !$("#phase-template").value;
+  const disabled = state.creatingSnapshotCase || state.initialAnalyzing || state.capturing || state.importingDemo ||
+    !state.snapshot || state.snapshotRequestedId !== state.snapshot.id || !$("#phase-template").value;
+  $("#create-from-snapshot").disabled = disabled;
+  $("#create-demo-joint").disabled = disabled;
 }
 
 function renderSnapshot() {
@@ -752,16 +773,43 @@ function bindCaptureEvents() {
       throw error;
     } finally { state.capturing = false; }
   }).finally(updateCaptureActionButtons));
+  $("#import-demo-trace").addEventListener("click", event => busy(event.currentTarget, async () => {
+    state.importingDemo = true;
+    updateCaptureActionButtons();
+    const knownIds = new Set(state.cases.map(item => item.id));
+    const status = $("#capture-status");
+    status.classList.remove("hidden", "failed");
+    status.textContent = "正在读取演示模型记录并筛选蓝方可见态势…";
+    try {
+      const data = await api("/api/import/demo-trace", { method: "POST", body: {} });
+      await refreshBootstrap();
+      const imported = Number(data.imported) || 0;
+      const skipped = data.skipped && typeof data.skipped === "object" ? data.skipped : {};
+      const privileged = Number(skipped.privileged_context) || 0;
+      const otherSkipped = Object.entries(skipped).reduce((sum, [reason, count]) =>
+        reason === "privileged_context" ? sum : sum + (Number(count) || 0), 0);
+      const summary = `导入 ${imported} 条，跳过特权态势 ${privileged} 条${otherSkipped ? `，其他跳过 ${otherSkipped} 条` : ""}${data.truncated ? "，日志读取窗口已截断" : ""}。`;
+      status.textContent = summary;
+      const latest = data.latest_case_id || data.case_ids?.at(-1) ||
+        state.cases.find(item => !knownIds.has(item.id))?.id || state.cases[0]?.id;
+      if (imported && latest) await selectCase(latest);
+      toast(summary);
+    } catch (error) {
+      status.classList.add("failed");
+      status.textContent = error.message;
+      throw error;
+    } finally { state.importingDemo = false; }
+  }).finally(updateCaptureActionButtons));
   $("#initial-only").addEventListener("change", event => {
     const button = $("#capture-now");
     button.replaceChildren(icon("plus"), document.createTextNode(event.target.checked ? "采集未推演初始态势" : "采集当前阶段态势"));
   });
   $("#initial-provider").addEventListener("change", updateCaptureActionButtons);
-  $("#snapshot-case-form").elements.instruction.addEventListener("input", updateCaptureActionButtons);
+  $("#snapshot-case-form").elements.instruction.addEventListener("input", () => { updateCaptureActionButtons(); updateSnapshotCreateButton(); });
   $("#initial-analyze").addEventListener("click", event => {
     const form = $("#snapshot-case-form");
     if (!form.reportValidity() || state.initialAnalyzing || state.capturing) return;
-    const caseBody = snapshotCaseBody(form, "");
+    const caseBody = demoJointCaseBody(form);
     const providerId = $("#initial-provider").value;
     const count = Number($("#initial-count").value);
     const generalizationGroup = $("#generalization-group").value.trim();
@@ -774,11 +822,13 @@ function bindCaptureEvents() {
       status.classList.remove("hidden", "failed");
       status.textContent = "第 1 / 3 步：校验并采集未开始推演的初始态势…";
       let caseId = null;
+      let savedSnapshotId = null;
       try {
         const captured = await api("/api/middleware/capture", { method: "POST", body: captureBody });
         acceptSnapshot(captured.snapshot);
-        status.textContent = "第 2 / 3 步：初始态势已校验，正在保存所选阶段与本次提示词…";
-        const detail = await api("/api/cases", { method: "POST", body: { ...caseBody, snapshot_id: captured.snapshot.id } });
+        savedSnapshotId = captured.snapshot.id;
+        status.textContent = "第 2 / 3 步：初始态势已校验，正在按演示联合指挥 JSON 协议创建样本…";
+        const detail = await api(`/api/snapshots/${encodeURIComponent(savedSnapshotId)}/demo-joint-case`, { method: "POST", body: caseBody });
         caseId = detail.case.id;
         status.textContent = "第 3 / 3 步：标注样本已保存，正在提交模型分析任务…";
         const job = await api(`/api/cases/${encodeURIComponent(caseId)}/generate`, { method: "POST", body: { provider_id: providerId, count } });
@@ -786,11 +836,11 @@ function bindCaptureEvents() {
         pollJob(job.job_id);
         await refreshBootstrap();
         await selectCase(caseId);
-        status.textContent = "初始态势已采集，模型分析已开始；回答将保存到新建标注样本。";
-        toast("初始态势校验通过，模型分析已开始。");
+        status.textContent = "初始态势已采集，联合指挥 JSON 分析已开始；回答将保存到新建标注样本。";
+        toast("联合指挥 JSON 样本已创建，模型分析已开始。");
       } catch (error) {
         status.classList.add("failed");
-        status.textContent = `${error.message}${caseId ? "\n态势与标注样本已保存，可在偏好标注页继续采集回答。" : ""}`;
+        status.textContent = `${error.message}${caseId ? "\n态势与联合指挥样本已保存，可在偏好标注页继续采集回答。" : savedSnapshotId ? "\n态势快照已保存。若演示联合指挥协议暂不可用，可在下方选择这份快照并创建通用文字输入样本。" : ""}`;
         if (caseId) {
           try { await refreshBootstrap(); await selectCase(caseId); } catch (_) { /* Keep the original operation error. */ }
         }
@@ -813,7 +863,23 @@ function bindCaptureEvents() {
         const detail = await api("/api/cases", { method: "POST", body });
         await refreshBootstrap();
         await selectCase(detail.case.id);
-        toast("已用当前态势和阶段提示词创建标注样本。现在可以采集模型回答。");
+        toast("通用文字输入样本已创建。现在可以采集模型回答。");
+      } finally { state.creatingSnapshotCase = false; }
+    }, $(".form-error", form)).finally(updateSnapshotCreateButton);
+  });
+  $("#create-demo-joint").addEventListener("click", event => {
+    const form = $("#snapshot-case-form");
+    if (!form.reportValidity() || state.creatingSnapshotCase || !state.snapshot || state.snapshotRequestedId !== state.snapshot.id) return;
+    busy(event.currentTarget, async () => {
+      state.creatingSnapshotCase = true;
+      updateSnapshotCreateButton();
+      try {
+        const detail = await api(`/api/snapshots/${encodeURIComponent(state.snapshot.id)}/demo-joint-case`, {
+          method: "POST", body: demoJointCaseBody(form)
+        });
+        await refreshBootstrap();
+        await selectCase(detail.case.id);
+        toast("联合指挥 JSON 样本已创建。现在可以采集模型回答并检查区域与单元分配。");
       } finally { state.creatingSnapshotCase = false; }
     }, $(".form-error", form)).finally(updateSnapshotCreateButton);
   });
@@ -1083,7 +1149,7 @@ async function start() {
     banner.textContent = error.message;
     banner.classList.remove("hidden");
     $("#case-list").replaceChildren(node("p", "sidebar-empty", "服务暂时不可用，请确认服务已启动后刷新页面。"));
-    $$("#new-case, #empty-new, #load-demo, #open-import, #open-settings, #open-export, #capture-now, #open-snapshot-import, #open-middleware, #open-templates").forEach(button => { button.disabled = true; });
+    $$("#new-case, #empty-new, #load-demo, #open-import, #open-settings, #open-export, #capture-now, #open-snapshot-import, #import-demo-trace, #open-middleware, #open-templates").forEach(button => { button.disabled = true; });
   }
 }
 
