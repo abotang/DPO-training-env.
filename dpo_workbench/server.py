@@ -11,7 +11,7 @@ import threading
 from urllib.parse import parse_qs, urlsplit
 import webbrowser
 
-from .providers import GenerationManager
+from .providers import ActiveGenerationError, GenerationManager
 from .store import NotFound, ValidationError
 from .scenario_store import ScenarioStore as Store
 from .middleware import capture_situation, capture_initial_situation
@@ -255,6 +255,12 @@ class Handler(BaseHTTPRequestHandler):
                 fn = store.update_case if match[1] == "cases" else store.label_candidate
                 return self._send(fn(match[2], data))
         elif method == "DELETE":
+            match = re.fullmatch(r"/api/candidates/([A-Za-z0-9_-]+)", path)
+            if match:
+                return self._send(self.server.manager.delete_candidate(match[1]))
+            match = re.fullmatch(r"/api/cases/([A-Za-z0-9_-]+)", path)
+            if match:
+                return self._send(self.server.manager.delete_case(match[1]))
             match = re.fullmatch(r"/api/(pairs|providers)/([A-Za-z0-9_-]+)", path)
             if match:
                 if match[1] == "pairs":
@@ -268,6 +274,8 @@ class Handler(BaseHTTPRequestHandler):
             self._route(method)
         except (NotFound, KeyError):
             self._send({"error": "记录不存在，请刷新后重试"}, 404)
+        except ActiveGenerationError as exc:
+            self._send({"error": str(exc)}, 409)
         except (ValidationError, ValueError) as exc:
             self._send({"error": str(exc)}, 400)
         except (BrokenPipeError, ConnectionResetError, TimeoutError):

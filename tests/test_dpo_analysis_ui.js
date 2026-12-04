@@ -11,6 +11,10 @@ const source = fs.readFileSync(path.join(root, "app.js"), "utf8").replace(/\nsta
 const originalPrompt = "拿到态势数据分析态势，明确已方防御重心，敌方进攻轴线，整个战场态势的核心制空区在哪里";
 assert.ok(html.includes(originalPrompt), "the user's original wording remains unchanged");
 assert.ok(html.includes('id="analysis-user-prompt"'));
+assert.ok(!/<textarea id="analysis-user-prompt"[^>]*readonly/.test(html), "analysis prompt can be edited for a new round");
+assert.ok(html.includes('id="analysis-delete-case"'));
+assert.ok(html.includes('id="delete-case"'));
+assert.ok(html.includes('id="analysis-frozen-instruction"'));
 assert.ok(!html.includes("联合指挥"));
 assert.ok(!html.includes('id="create-demo-joint"'));
 assert.ok(html.includes('name="enable_thinking"'));
@@ -46,7 +50,9 @@ function element(key) {
 }
 const context = vm.createContext({
   document: { querySelector: element, querySelectorAll: () => [], createElement: tag => element(`created-${tag}-${Math.random()}`) },
-  Map, Set, console, setTimeout, originalPrompt, assert, element,
+  Map, Set, console, setTimeout, originalPrompt, assert, element, elements,
+  confirm: () => true,
+  DPOReview: { forgetCandidate() {} },
   FormData: class {
     constructor(form) { this.form = form; }
     *[Symbol.iterator]() { yield* Object.entries(this.form.fields || {}); }
@@ -130,6 +136,20 @@ vm.runInContext(source, context);
     assert.equal(calls[0].url, '/api/snapshots/snapshot-a/analysis-case');
     assert.equal(calls[1].url, '/api/cases/analysis-b/generate');
 
+    form.elements.instruction.value = '增加依据约束，只根据已探测目标判断轴线';
+    calls = [];
+    $('#analyze-snapshot').listeners.click({currentTarget: $('#analyze-snapshot')});
+    await settle();
+    assert.equal(calls[0].body.instruction, form.elements.instruction.value, 'edited wording is frozen into a newly created analysis round');
+    assert.equal(calls[1].url, '/api/cases/analysis-b/generate');
+    form.elements.instruction.value = originalPrompt;
+
+    elements.set('#analysis-user-prompt', form.elements.instruction);
+    state.analysisDetail = {case:{id:'analysis-b'},context:{instruction:'旧组已经冻结的提示词'},candidates:[],pairs:[]};
+    $('#analysis-use-frozen-prompt').listeners.click();
+    assert.equal(form.elements.instruction.value,'旧组已经冻结的提示词','the frozen instruction can be copied into the new editable draft');
+    assert.equal($('#analysis-generation-settings').open,true);
+
     let refreshedCase;
     refreshCase = async id => { refreshedCase = id; };
     state.activeId = 'unrelated-case';
@@ -149,6 +169,54 @@ vm.runInContext(source, context);
     assert.equal(calls[0].url, '/api/candidates/candidate-b');
     assert.equal(calls[0].body.label, 'good');
     assert.equal(refreshedCase, 'analysis-b', 'inline labels refresh their own analysis case, not the currently selected sidebar case');
+
+    assert.equal(typeof $('#analysis-delete-case').listeners.click, 'function');
+    assert.equal(typeof $('#delete-case').listeners.click, 'function');
+    let confirmation = '';
+    confirm = message => { confirmation = message; return false; };
+    const deleteButton = element('delete-case-test');
+    let deletedCalls = [];
+    api = async (url, options) => { deletedCalls.push({url,method:options?.method}); return {}; };
+    const disposable = {case:{id:'analysis-delete',title:'旧组'},candidates:[{id:'candidate-delete'}],pairs:[{chosen_id:'candidate-delete',rejected_id:'candidate-other'}]};
+    state.analysisCaseId = 'analysis-delete';
+    state.analysisDetail = disposable;
+    state.activeId = 'analysis-delete';
+    state.detail = disposable;
+    state.snapshot = {id:'snapshot-a'};
+    state.notes.set('candidate-delete','bad reason');
+    candidateFlowFor('analysis-delete').rawOpen.set('candidate-delete',true);
+    await deleteCaseFromWorkbench(deleteButton,'analysis-delete');
+    assert.equal(deletedCalls.length,0,'cancelled deletion leaves data intact');
+    assert.ok(confirmation.includes('1 份回答、1 对偏好数据'));
+    assert.ok(confirmation.includes('态势快照会保留'));
+    confirm = () => true;
+    api = async () => { throw Error('generation still active'); };
+    await deleteCaseFromWorkbench(deleteButton,'analysis-delete');
+    assert.equal(state.analysisCaseId,'analysis-delete','server rejection leaves the current round visible');
+    assert.equal(state.notes.has('candidate-delete'),true);
+    api = async (url, options) => { deletedCalls.push({url,method:options?.method}); return {}; };
+    await deleteCaseFromWorkbench(deleteButton,'analysis-delete');
+    assert.equal(deletedCalls[0].url,'/api/cases/analysis-delete');
+    assert.equal(deletedCalls[0].method,'DELETE');
+    assert.equal(state.analysisCaseId,null);
+    assert.equal(state.analysisDetail,null);
+    assert.equal(state.activeId,null);
+    assert.equal(state.detail,null);
+    assert.equal(state.candidateFlows.has('analysis-delete'),false);
+    assert.equal(state.notes.has('candidate-delete'),false);
+    assert.equal(state.snapshot.id,'snapshot-a','deleting a review group keeps the source snapshot');
+
+    const candidateCase = {case:{id:'analysis-candidate'},candidates:[{id:'candidate-c'}],pairs:[{chosen_id:'candidate-c',rejected_id:'candidate-d'}]};
+    state.analysisCaseId = 'analysis-candidate';state.analysisDetail = candidateCase;
+    state.notes.set('candidate-c','unsaved');
+    const cardForDelete = element('card-for-delete');
+    cardForDelete.dataset = {caseId:'analysis-candidate',candidateId:'candidate-c'};
+    deletedCalls = [];
+    await deleteCandidateFromWorkbench(element('delete-candidate-test'),cardForDelete);
+    assert.equal(deletedCalls[0].url,'/api/candidates/candidate-c');
+    assert.equal(deletedCalls[0].method,'DELETE');
+    assert.equal(state.notes.has('candidate-c'),false);
+    assert.equal(refreshedCase,'analysis-candidate');
 
     renderProviderList = () => {};
     renderProviderSelect = () => {};

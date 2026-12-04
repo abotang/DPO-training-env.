@@ -261,6 +261,46 @@ class Store:
             self._audit(db, row["case_id"], "candidate_reviewed", {"candidate_id": identifier, "old_label": row["label"], "label": label, "note": note, "invalidated_pairs": invalid})
         return self.get_case(row["case_id"])
 
+    def _delete_candidate_dependencies(self, db, identifier):
+        """Subclass hook for records that point at a candidate."""
+
+    def _delete_case_dependencies(self, db, identifier):
+        """Subclass hook for records that point at a case."""
+        return {}
+
+    def candidate_case_id(self, identifier):
+        with self.connect() as db:
+            return self._find(db, "candidates", identifier)["case_id"]
+
+    def delete_candidate(self, identifier):
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = self._find(db, "candidates", identifier)
+            case_id = row["case_id"]
+            pair_ids = [pair["id"] for pair in db.execute(
+                "SELECT id FROM pairs WHERE chosen_id=? OR rejected_id=?", (identifier, identifier))]
+            db.execute("DELETE FROM pairs WHERE chosen_id=? OR rejected_id=?", (identifier, identifier))
+            self._delete_candidate_dependencies(db, identifier)
+            db.execute("DELETE FROM candidates WHERE id=?", (identifier,))
+            self._audit(db, case_id, "candidate_removed", {
+                "candidate_id": identifier, "removed_pair_ids": pair_ids,
+            })
+        return self.get_case(case_id)
+
+    def delete_case(self, identifier):
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self._find(db, "cases", identifier)
+            candidates = db.execute("SELECT COUNT(*) FROM candidates WHERE case_id=?", (identifier,)).fetchone()[0]
+            pairs = db.execute("SELECT COUNT(*) FROM pairs WHERE case_id=?", (identifier,)).fetchone()[0]
+            dependencies = self._delete_case_dependencies(db, identifier)
+            db.execute("DELETE FROM pairs WHERE case_id=?", (identifier,))
+            db.execute("DELETE FROM candidates WHERE case_id=?", (identifier,))
+            db.execute("DELETE FROM reviews WHERE case_id=?", (identifier,))
+            db.execute("DELETE FROM cases WHERE id=?", (identifier,))
+        return {"deleted_case_id": identifier, "removed_candidates": candidates,
+                "removed_pairs": pairs, **dependencies}
+
     def add_pair(self, case_id, data):
         if not isinstance(data, dict):
             raise ValidationError("偏好对必须是对象")

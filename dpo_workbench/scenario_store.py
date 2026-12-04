@@ -284,6 +284,15 @@ class ScenarioStore(Store):
         with self.connect() as db:
             return {"snapshot": self._snapshot(self._find(db, "snapshots", identifier))}
 
+    def _delete_candidate_dependencies(self, db, identifier):
+        db.execute("DELETE FROM demo_trace_imports WHERE candidate_id=?", (identifier,))
+
+    def _delete_case_dependencies(self, db, identifier):
+        context = db.execute("SELECT snapshot_id FROM case_context WHERE case_id=?", (identifier,)).fetchone()
+        db.execute("DELETE FROM demo_trace_imports WHERE case_id=?", (identifier,))
+        db.execute("DELETE FROM case_context WHERE case_id=?", (identifier,))
+        return {"snapshot_id": context["snapshot_id"] if context else None}
+
     def import_demo_trace_items(self, items):
         """Idempotently attach actual demo calls to cases with the same input."""
         if not isinstance(items, list) or len(items) > 500:

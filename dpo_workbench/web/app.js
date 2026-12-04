@@ -200,6 +200,7 @@ function renderDetail() {
   $("#case-tags").replaceChildren(...(item.tags || []).map(tag => node("span", "tag", tag)));
   renderCaseContext(detail.context || item.context);
   $("#copy-case").classList.toggle("hidden", Boolean(detail.context || item.context));
+  $("#delete-case").disabled = caseHasRunningJob(item.id);
   $("#prompt-content").textContent = item.prompt;
   $("#system-content").textContent = item.system_prompt || "";
   $("#system-container").classList.toggle("hidden", !item.system_prompt);
@@ -226,6 +227,10 @@ function newestCandidates(detail) {
 }
 
 function candidateIsPending(candidate) { return !candidate.label || candidate.label === "pending"; }
+
+function caseHasRunningJob(caseId) {
+  return [...state.jobs.values()].some(job => job.case_id === caseId && ["queued", "running"].includes(job.status));
+}
 
 function isEditingCandidate(caseId) {
   const active = document.activeElement;
@@ -359,6 +364,8 @@ function renderCandidateFlow(container, detail, analysis = false) {
       card._candidateSignature = signature;
       shell.stage.replaceChildren(card);
     }
+    const remove = shell.stage.firstElementChild?.querySelector?.("[data-delete-candidate]");
+    if (remove) remove.disabled = caseHasRunningJob(caseId);
   } else if (oldCard?.dataset.candidateId || shell.emptyCaseId !== caseId || shell.emptyCount !== ordered.length) {
     shell.stage.replaceChildren(node("p", ordered.length ? "candidate-flow-complete" : "candidate-empty", ordered.length
       ? "已评估回答已收起，可展开复查或继续生成新回答。"
@@ -386,6 +393,12 @@ function renderCandidate(candidate, index, caseId = state.activeId, analysis = i
   title.title = name;
   source.append(title, node("small", "", `${candidate.source === "manual" ? "手动录入" : "模型采集"} · ${dateLabel(candidate.created_at)}`));
   header.append(source, node("span", `label-badge badge-${candidate.label || "pending"}`, labels[candidate.label] || labels.pending));
+  const remove = node("button", "candidate-delete", "删除");
+  remove.type = "button";
+  remove.dataset.deleteCandidate = candidate.id;
+  remove.disabled = caseHasRunningJob(caseId);
+  remove.setAttribute("aria-label", `删除回答 ${index + 1}`);
+  header.append(remove);
   card.append(header);
   if (analysis) {
     const raw = node("details", "analysis-raw-result");
@@ -508,6 +521,7 @@ function renderGenerationStatus() {
   const jobs = [...state.jobs.values()].filter(job => job.case_id === state.activeId);
   const running = jobs.some(job => ["queued", "running"].includes(job.status));
   $("#generate").disabled = !state.providers.length || !state.activeId || running;
+  if (state.detail) $("#delete-case").disabled = running;
   if (!jobs.length) { banner.classList.add("hidden"); return; }
   const job = jobs[jobs.length - 1];
   banner.classList.remove("hidden");
@@ -789,7 +803,7 @@ function updateCaptureActionButtons() {
   const configured = Boolean(state.providers.length && $("#initial-provider").value);
   const prompted = Boolean($("#snapshot-case-form").elements.instruction.value.trim());
   $("#initial-analyze").disabled = pending || !configured || !prompted;
-  $("#initial-analysis-hint").textContent = !configured ? "尚未配置分析模型，请先在右上角“模型配置”中添加阿里云接口。" : !prompted ? "态势分析原始要求不可为空。" : "一键分析先校验未推演初始态势，再创建独立态势分析样本；校验失败不会请求模型。";
+  $("#initial-analysis-hint").textContent = !configured ? "尚未配置分析模型，请先在右上角“模型配置”中添加阿里云接口。" : !prompted ? "态势分析提示词不能为空。" : "一键分析先校验未推演初始态势，再创建独立态势分析样本；校验失败不会请求模型。";
   updateSnapshotCreateButton();
 }
 
@@ -831,7 +845,10 @@ function renderAnalysisResults() {
   const detail = state.analysisDetail;
   $("#analysis-results-panel").classList.toggle("hidden", !detail);
   if (!detail) return;
+  $("#analysis-delete-case").disabled = caseHasRunningJob(detail.case.id);
   $("#analysis-result-context").textContent = `${detail.case.title} · 想定时间 ${timeText(detail.context?.scenario_time)} · ${(detail.candidates || []).length} 份回答`;
+  $("#analysis-frozen-instruction").textContent = detail.context?.instruction || "本组提示词暂无记录";
+  $("#analysis-use-frozen-prompt").disabled = !detail.context?.instruction;
   renderCandidateFlow($("#analysis-results"), detail, true);
   $("#analysis-generation-settings").open = candidateFlowFor(detail.case.id).settingsOpen;
   renderAnalysisStatus();
@@ -841,6 +858,7 @@ function renderAnalysisStatus() {
   const banner = $("#analysis-status");
   const jobs = [...state.jobs.values()].filter(job => job.case_id === state.analysisCaseId);
   const job = jobs[jobs.length - 1];
+  if (state.analysisDetail) $("#analysis-delete-case").disabled = caseHasRunningJob(state.analysisDetail.case.id);
   banner.classList.toggle("hidden", !job);
   if (!job) return;
   const running = ["queued", "running"].includes(job.status);
@@ -1133,6 +1151,19 @@ function bindCaptureEvents() {
   $("#analysis-open-annotation").addEventListener("click", event => {
     if (state.analysisCaseId) busy(event.currentTarget, () => selectCase(state.analysisCaseId));
   });
+  $("#analysis-delete-case").addEventListener("click", event => {
+    if (state.analysisCaseId) deleteCaseFromWorkbench(event.currentTarget, state.analysisCaseId);
+  });
+  $("#analysis-use-frozen-prompt").addEventListener("click", () => {
+    const instruction = state.analysisDetail?.context?.instruction;
+    if (!instruction) return;
+    const input = $("#analysis-user-prompt");
+    input.value = instruction;
+    updateCaptureActionButtons();
+    updateSnapshotCreateButton();
+    $("#analysis-generation-settings").open = true;
+    input.focus?.();
+  });
   $("#analysis-continue").addEventListener("click", () => {
     if (state.analysisCaseId) candidateFlowFor(state.analysisCaseId).settingsOpen = true;
     const settings = $("#analysis-generation-settings");
@@ -1207,11 +1238,75 @@ function bindCaptureEvents() {
   });
 }
 
+function deleteCaseFromWorkbench(button, caseId) {
+  const detail = state.analysisDetail?.case.id === caseId ? state.analysisDetail : state.detail?.case.id === caseId ? state.detail : null;
+  if (!detail) return;
+  const candidateCount = (detail.candidates || []).length;
+  const pairCount = (detail.pairs || []).length;
+  const message = `删除整组「${detail.case.title}」及 ${candidateCount} 份回答、${pairCount} 对偏好数据？\n态势快照会保留；删除后无法撤销。`;
+  if (!confirm(message)) return;
+  return busy(button, async () => {
+    await api(`/api/cases/${encodeURIComponent(caseId)}`, { method: "DELETE" });
+    for (const candidate of detail.candidates || []) {
+      state.notes.delete(candidate.id);
+      state.pendingCandidates.delete(candidate.id);
+      if (typeof DPOReview !== "undefined") DPOReview.forgetCandidate?.(caseId, candidate.id);
+    }
+    state.candidateFlows.delete(caseId);
+    for (const [jobId, job] of state.jobs) if (job.case_id === caseId) state.jobs.delete(jobId);
+    if (state.analysisCaseId === caseId) {
+      ++state.analysisVersion;
+      state.analysisCaseId = null;
+      state.analysisDetail = null;
+    }
+    if (state.activeId === caseId) {
+      ++state.selectionVersion;
+      state.activeId = null;
+      state.requestedId = null;
+      state.detail = null;
+    }
+    try { if (localStorage.getItem("dpo-active-case") === caseId) localStorage.removeItem("dpo-active-case"); }
+    catch (_) { /* Browser storage is optional. */ }
+    renderAnalysisResults();
+    renderDetail();
+    await refreshBootstrap();
+    toast(`已删除本组 ${candidateCount} 份回答和 ${pairCount} 对偏好数据；态势快照仍在。`);
+  });
+}
+
+function deleteCandidateFromWorkbench(button, card) {
+  const caseId = card.dataset.caseId;
+  const candidateId = card.dataset.candidateId;
+  const detail = state.analysisDetail?.case.id === caseId ? state.analysisDetail : state.detail?.case.id === caseId ? state.detail : null;
+  if (!detail || state.pendingCandidates.has(candidateId)) return;
+  const candidate = (detail.candidates || []).find(item => item.id === candidateId);
+  if (!candidate) return;
+  const pairCount = (detail.pairs || []).filter(pair => pair.chosen_id === candidateId || pair.rejected_id === candidateId).length;
+  const message = `删除这份回答及其评价？${pairCount ? `\n引用它的 ${pairCount} 对偏好数据也会删除。` : ""}\n删除后无法撤销。`;
+  if (!confirm(message)) return;
+  return busy(button, async () => {
+    setCandidateBusy(candidateId, true);
+    try {
+      await api(`/api/candidates/${encodeURIComponent(candidateId)}`, { method: "DELETE" });
+      state.notes.delete(candidateId);
+      const flow = candidateFlowFor(caseId);
+      flow.rawOpen.delete(candidateId);
+      flow.previewOpen.delete(candidateId);
+      if (typeof DPOReview !== "undefined") DPOReview.forgetCandidate?.(caseId, candidateId);
+      await refreshCase(caseId);
+      toast(`已删除这份回答${pairCount ? `及关联的 ${pairCount} 对偏好数据` : ""}。`);
+    } finally { setCandidateBusy(candidateId, false); }
+  });
+}
+
 function bindEvents() {
   bindCaptureEvents();
   $("#new-case").addEventListener("click", () => openNewCase());
   $("#empty-new").addEventListener("click", () => openNewCase());
   $("#copy-case").addEventListener("click", () => openNewCase(true));
+  $("#delete-case").addEventListener("click", event => {
+    if (state.activeId) deleteCaseFromWorkbench(event.currentTarget, state.activeId);
+  });
   $$('[data-close]').forEach(button => button.addEventListener("click", () => button.closest("dialog").close()));
   $$("dialog").forEach(dialog => dialog.addEventListener("click", event => {
     if (event.target === dialog) {
@@ -1272,9 +1367,13 @@ function bindEvents() {
     }
   });
   container.addEventListener("click", event => {
-    const button = event.target.closest("[data-label], .save-note");
+    const button = event.target.closest("[data-label], .save-note, [data-delete-candidate]");
     if (!button) return;
     const card = button.closest("[data-candidate-id]");
+    if (button.dataset.deleteCandidate) {
+      deleteCandidateFromWorkbench(button, card);
+      return;
+    }
     const candidateId = card.dataset.candidateId;
     if (state.pendingCandidates.has(candidateId)) return;
     const caseId = card.dataset.caseId;

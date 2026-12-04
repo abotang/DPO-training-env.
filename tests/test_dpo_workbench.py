@@ -12,7 +12,8 @@ import unittest
 from unittest.mock import MagicMock, patch
 import urllib.error
 
-from dpo_workbench.providers import GenerationManager, ProviderError, generate_response
+from dpo_workbench.providers import (ActiveGenerationError, GenerationManager,
+                                      ProviderError, generate_response)
 from dpo_workbench.store import Store
 
 
@@ -102,6 +103,30 @@ class WorkbenchStoreTests(unittest.TestCase):
         self.assertEqual(len(detail["candidates"]), 2)
         self.assertEqual(detail["pairs"], [])
         self.assertEqual(self.store.export(), [])
+
+    def test_deleting_candidate_removes_only_its_pairs(self):
+        case_id, chosen_id, rejected_id, _ = self.paired_case()
+        another_bad = self.candidate(case_id, "错误的另一个回答", "bad")
+        self.store.add_pair(case_id, {"chosen_id": chosen_id, "rejected_id": another_bad})
+        detail = self.store.delete_candidate(rejected_id)
+        self.assertEqual({row["id"] for row in detail["candidates"]}, {chosen_id, another_bad})
+        self.assertEqual(len(detail["pairs"]), 1)
+        self.assertEqual(detail["pairs"][0]["rejected_id"], another_bad)
+        self.assertEqual(len(self.store.export()), 1)
+        with self.assertRaises(KeyError):
+            self.store.delete_candidate(rejected_id)
+
+    def test_deleting_case_removes_answers_pairs_and_reviews(self):
+        case_id, _, _, _ = self.paired_case()
+        another_case = self.new_case(prompt="其他游戏场景")
+        deleted = self.store.delete_case(case_id)
+        self.assertEqual(deleted["deleted_case_id"], case_id)
+        self.assertEqual((deleted["removed_candidates"], deleted["removed_pairs"]), (2, 1))
+        self.assertEqual(self.store.stats(), {"cases": 1, "candidates": 0, "pairs": 0, "pending": 0})
+        self.assertEqual(self.store.get_case(another_case)["case"]["id"], another_case)
+        with self.store.connect() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM reviews WHERE case_id=?", (case_id,)).fetchone()[0], 0)
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
     def test_data_survives_store_reopen(self):
         case_id, _, _, _ = self.paired_case()
@@ -453,6 +478,37 @@ class WorkbenchProviderTests(unittest.TestCase):
         self.assertEqual(store.add_candidate.call_args.args[1]["source"], "cloud")
         self.assertIn("限流", job["error"])
 
+    def test_deletion_waits_for_active_generation(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = Store(root)
+            case_id = store.create_case({"prompt": "游戏态势"})["case"]["id"]
+            candidate_id = store.add_candidate(case_id, {"content": "旧方案"})["candidates"][0]["id"]
+            provider_id = store.save_provider({"name": "测试", "base_url": "http://127.0.0.1:1/v1",
+                                               "model": "mock", "api_key_env": ""})["id"]
+            manager = GenerationManager(store)
+            self.addCleanup(manager.close)
+            entered, release = threading.Event(), threading.Event()
+
+            def slow_response(*_args, **_kwargs):
+                entered.set()
+                release.wait(3)
+                return {"content": "新方案", "model": "mock", "metadata": {}}
+
+            with patch("dpo_workbench.providers.generate_response", side_effect=slow_response):
+                job_id = manager.start(case_id, provider_id, 1)["job_id"]
+                self.assertTrue(entered.wait(3))
+                with self.assertRaises(ActiveGenerationError):
+                    manager.delete_candidate(candidate_id)
+                with self.assertRaises(ActiveGenerationError):
+                    manager.delete_case(case_id)
+                release.set()
+                for _ in range(300):
+                    if manager.get(job_id)["status"] not in ("queued", "running"):
+                        break
+                    time.sleep(.01)
+            self.assertEqual(manager.get(job_id)["status"], "completed")
+            self.assertEqual(manager.delete_case(case_id)["removed_candidates"], 2)
+
 
 class WorkbenchHTTPTests(unittest.TestCase):
     def setUp(self):
@@ -534,6 +590,20 @@ class WorkbenchHTTPTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["chosen"], [{"role": "assistant", "content": "药水售完"}])
         self.assertEqual(rows[0]["rejected"], [{"role": "assistant", "content": "可以购买药水"}])
+
+    def test_delete_routes_require_token_and_return_updated_data(self):
+        case_id = self.server.store.create_case({"prompt": "游戏输入"})["case"]["id"]
+        candidate_id = self.server.store.add_candidate(case_id, {"content": "一个回答"})["candidates"][0]["id"]
+        status, _, _ = self.request("DELETE", f"/api/candidates/{candidate_id}")
+        self.assertEqual(status, 403)
+        status, _, body = self.request("DELETE", f"/api/candidates/{candidate_id}", token=True)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["candidates"], [])
+        status, _, body = self.request("DELETE", f"/api/cases/{case_id}", token=True)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["deleted_case_id"], case_id)
+        status, _, _ = self.request("GET", f"/api/cases/{case_id}")
+        self.assertEqual(status, 404)
 
     def test_provider_response_identifies_new_item_with_duplicate_name_and_model(self):
         provider = {"name": "同名教师模型", "model": "same-model", "api_key_env": ""}

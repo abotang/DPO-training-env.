@@ -77,6 +77,32 @@ class AnalysisAgentTests(unittest.TestCase):
         self.assertEqual(self.case()["case"]["id"], detail["case"]["id"])
         self.assertNotIn("demo_joint_initial", {row["id"] for row in self.store.list_templates()})
 
+    def test_new_instruction_creates_new_case_and_deletion_keeps_snapshot(self):
+        old = self.case()
+        old_id = old["case"]["id"]
+        changed = self.store.create_analysis_case(self.snapshot["id"], {
+            "instruction": "分析当前态势，先说明已探测目标，再建议核心区域。",
+        })
+        self.assertNotEqual(changed["case"]["id"], old_id)
+        self.assertEqual(json.loads(changed["case"]["prompt"])["instruction"],
+                         "分析当前态势，先说明已探测目标，再建议核心区域。")
+        self.assertEqual(self.store.create_analysis_case(self.snapshot["id"], {
+            "instruction": "分析当前态势，先说明已探测目标，再建议核心区域。",
+        })["case"]["id"], changed["case"]["id"])
+        candidate_id = self.store.add_candidate(old_id, {"content": "旧方案"})["candidates"][0]["id"]
+        with self.store.connect() as db:
+            db.execute("INSERT INTO demo_trace_imports VALUES (?,?,?,?)", (
+                "old-session", "old-call", old_id, candidate_id))
+        deleted = self.store.delete_case(old_id)
+        self.assertEqual(deleted["snapshot_id"], self.snapshot["id"])
+        self.assertEqual(deleted["removed_candidates"], 1)
+        self.assertEqual(self.store.get_snapshot(self.snapshot["id"])["snapshot"]["id"], self.snapshot["id"])
+        self.assertEqual(self.store.get_case(changed["case"]["id"])["case"]["id"], changed["case"]["id"])
+        self.assertNotIn(candidate_id, {row["id"] for row in self.store.get_case(changed["case"]["id"])["candidates"]})
+        with self.store.connect() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM demo_trace_imports WHERE case_id=?", (old_id,)).fetchone()[0], 0)
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
     def test_validator_checks_observed_evidence_and_geometry(self):
         prompt = self.case()["case"]["prompt"]
         answer = good_answer()
@@ -148,6 +174,17 @@ class AnalysisAgentTests(unittest.TestCase):
         self.assertTrue(preview["schema_valid"])
         self.assertIn("enemy_axis", {shape["id"] for shape in preview["shapes"]})
         self.assertIn("core_airspace", {shape["id"] for shape in preview["shapes"]})
+        handler.server.manager = GenerationManager(self.store)
+        self.addCleanup(handler.server.manager.close)
+        handler.path = f"/api/candidates/{candidate['id']}"
+        status, after_candidate = handler._route("DELETE")
+        self.assertEqual(status, 200)
+        self.assertEqual(after_candidate["candidates"], [])
+        handler.path = f"/api/cases/{case_id}"
+        status, after_case = handler._route("DELETE")
+        self.assertEqual(status, 200)
+        self.assertEqual(after_case["deleted_case_id"], case_id)
+        self.assertEqual(after_case["snapshot_id"], self.snapshot["id"])
 
     def test_legacy_joint_template_removed_but_historical_case_readable(self):
         old = self.store.create_case({"prompt": "历史联合指挥输入"})

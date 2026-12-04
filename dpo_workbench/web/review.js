@@ -165,6 +165,15 @@ const DPOReview = (() => {
     setStatus(status, "已发送清除请求，等待墨子地图确认。", "info");
   }
 
+  function forgetCandidate(caseId, candidateId) {
+    cache.delete(`${caseId}:${candidateId}`);
+    if (connection?.candidateId !== candidateId) return;
+    connection.preview = null;
+    connection.candidateId = undefined;
+    connection.status = null;
+    if (connection.ready) sendToMozi();
+  }
+
   function sketch(preview) {
     const svg = svgElement("svg", { viewBox: "0 0 640 300", role: "img", "aria-label": "候选方案经纬度示意图" });
     svg.classList.add("review-map-svg");
@@ -480,7 +489,7 @@ const DPOReview = (() => {
   }
 
   if (typeof window !== "undefined") window.addEventListener("message", onMoziMessage);
-  return { mountPanel, _test: { loopbackUrl, point, normalizeId, coordinateLabel, previewMessage, validMoziReply, sketch, analysisSummary } };
+  return { mountPanel, forgetCandidate, _test: { loopbackUrl, point, normalizeId, coordinateLabel, previewMessage, validMoziReply, sketch, analysisSummary } };
 })();
 
 if (typeof window !== "undefined") window.DPOReview = DPOReview;

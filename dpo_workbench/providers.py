@@ -34,6 +34,10 @@ class ProviderError(ValueError):
     """A provider failure whose message is safe to show to the user."""
 
 
+class ActiveGenerationError(ValueError):
+    """A case cannot be removed while its generation worker may still write."""
+
+
 def default_enable_thinking(base_url: str, model: str) -> bool | None:
     """Use the existing Aliyun Flash configuration without extending other APIs."""
     try:
@@ -244,6 +248,9 @@ class GenerationManager:
         with self._lock:
             if self._closed:
                 raise ValueError("平台正在关闭，不能开始新的采集任务。")
+            # Deletion uses this same lock. Recheck after the earlier read so a
+            # removed case cannot acquire a new worker from stale case data.
+            self.store.get_case(case_id)
             active = [job for job in self._jobs.values() if job["status"] in ("queued", "running")]
             if any(job["case_id"] == case_id for job in active):
                 raise ValueError("该输入已有采集任务正在运行，请等待完成。")
@@ -266,6 +273,22 @@ class GenerationManager:
                 self._jobs.pop(job_id, None)
             raise ValueError("无法启动采集任务，请稍后重试。") from None
         return {"job_id": job_id}
+
+    def _assert_case_idle(self, case_id: str):
+        if any(job["case_id"] == case_id and job["status"] in ("queued", "running")
+               for job in self._jobs.values()):
+            raise ActiveGenerationError("该输入仍在生成回答，请等待完成后再删除。")
+
+    def delete_candidate(self, candidate_id: str):
+        with self._lock:
+            case_id = self.store.candidate_case_id(candidate_id)
+            self._assert_case_idle(case_id)
+            return self.store.delete_candidate(candidate_id)
+
+    def delete_case(self, case_id: str):
+        with self._lock:
+            self._assert_case_idle(case_id)
+            return self.store.delete_case(case_id)
 
     def get(self, job_id: str) -> dict[str, Any]:
         with self._lock:
