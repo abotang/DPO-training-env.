@@ -1,3 +1,5 @@
+import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,6 +10,16 @@ from dpo_workbench.server import main
 
 
 class LauncherTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows batch entry point")
+    def test_desktop_batch_entry_point_runs_without_cmd_line_split(self):
+        root = Path(__file__).resolve().parent.parent
+        result = subprocess.run(
+            ["cmd", "/d", "/c", "call", str(root / "启动DPO数据平台.cmd"), "--help"],
+            cwd=root, capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("--no-browser", result.stdout)
+
     def test_reserved_windows_port_falls_back_to_os_assigned_loopback_port(self):
         with tempfile.TemporaryDirectory() as directory:
             for errno in (13, 10013, 10048):
