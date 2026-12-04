@@ -1,0 +1,27 @@
+[
+  {
+    "title": "游戏 NPC · 商店库存答复",
+    "system_prompt": "你是游戏中的商店 NPC，只依据给定库存回答玩家。",
+    "prompt": "药水库存为 0，面包库存为 3。玩家问：可以购买一瓶药水吗？",
+    "tags": [
+      "游戏 NPC",
+      "库存一致性"
+    ],
+    "candidates": [
+      {
+        "content": "药水已经售完，目前还有面包。",
+        "source": "manual",
+        "model": "示例 A",
+        "label": "good",
+        "note": "符合库存状态"
+      },
+      {
+        "content": "当然可以，我这就给你一瓶药水。",
+        "source": "manual",
+        "model": "示例 B",
+        "label": "bad",
+        "note": "与库存为零矛盾"
+      }
+    ]
+  }
+]

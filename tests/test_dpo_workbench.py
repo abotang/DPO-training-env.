@@ -1,0 +1,456 @@
+"""Behavioral checks for the standalone DPO collection workbench."""
+
+import json
+import io
+import http.client
+import tempfile
+import threading
+import time
+from pathlib import Path
+import unittest
+from unittest.mock import MagicMock, patch
+import urllib.error
+
+from dpo_workbench.providers import GenerationManager, ProviderError, generate_response
+from dpo_workbench.store import Store
+
+
+class WorkbenchStoreTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.store = Store(self.root)
+
+    def new_case(self, prompt="药水库存为 0，可以购买药水吗？", system="只依据游戏库存回答。"):
+        return self.store.create_case({
+            "title": "商店 NPC",
+            "prompt": prompt,
+            "system_prompt": system,
+            "tags": ["游戏", "NPC"],
+        })["case"]["id"]
+
+    def candidate(self, case_id, content, label="pending"):
+        detail = self.store.add_candidate(case_id, {"content": content, "source": "manual"})
+        candidate_id = next(row["id"] for row in detail["candidates"] if row["content"] == content)
+        if label != "pending":
+            self.store.label_candidate(candidate_id, {"label": label, "note": "人工复核"})
+        return candidate_id
+
+    def paired_case(self, prompt="药水库存为 0，可以购买药水吗？", system="只依据游戏库存回答。",
+                    chosen="药水已经售完了。", rejected="可以，马上给你一瓶药水。"):
+        case_id = self.new_case(prompt, system)
+        chosen_id = self.candidate(case_id, chosen, "good")
+        rejected_id = self.candidate(case_id, rejected, "bad")
+        detail = self.store.add_pair(case_id, {
+            "chosen_id": chosen_id, "rejected_id": rejected_id, "note": "优选符合库存。",
+        })
+        return case_id, chosen_id, rejected_id, detail["pairs"][0]["id"]
+
+    def test_labels_alone_do_not_export_training_data(self):
+        case_id = self.new_case()
+        self.candidate(case_id, "药水售完。", "good")
+        self.candidate(case_id, "可以购买药水。", "bad")
+        self.assertEqual(self.store.export(), [])
+        self.assertEqual(self.store.stats()["pairs"], 0)
+
+    def test_export_preserves_separate_system_and_assistant_messages(self):
+        self.paired_case()
+        data = self.store.export()
+        self.assertEqual(len(data), 1)
+        self.assertEqual(data[0], {
+            "prompt": [
+                {"role": "system", "content": "只依据游戏库存回答。"},
+                {"role": "user", "content": "药水库存为 0，可以购买药水吗？"},
+            ],
+            "chosen": [{"role": "assistant", "content": "药水已经售完了。"}],
+            "rejected": [{"role": "assistant", "content": "可以，马上给你一瓶药水。"}],
+        })
+
+    def test_empty_system_does_not_add_empty_message(self):
+        self.paired_case(system="")
+        self.assertEqual(self.store.export()[0]["prompt"], [
+            {"role": "user", "content": "药水库存为 0，可以购买药水吗？"},
+        ])
+
+    def test_llamafactory_export_keeps_system_and_ranking_fields(self):
+        self.paired_case()
+        data = self.store.export(format="llamafactory")
+        self.assertEqual(data, [{
+            "instruction": "药水库存为 0，可以购买药水吗？", "input": "",
+            "system": "只依据游戏库存回答。", "chosen": "药水已经售完了。",
+            "rejected": "可以，马上给你一瓶药水。",
+        }])
+
+    def test_relabel_invalidates_confirmed_pairs(self):
+        case_id, chosen_id, _, _ = self.paired_case()
+        self.store.label_candidate(chosen_id, {"label": "neutral", "note": "暂时无法判断"})
+        self.assertEqual(self.store.get_case(case_id)["pairs"], [])
+        self.assertEqual(self.store.export(), [])
+
+    def test_note_update_does_not_invalidate_still_correct_pair(self):
+        case_id, chosen_id, _, _ = self.paired_case()
+        self.store.label_candidate(chosen_id, {"label": "good", "note": "补充标注理由"})
+        self.assertEqual(len(self.store.get_case(case_id)["pairs"]), 1)
+        self.assertEqual(len(self.store.export()), 1)
+
+    def test_deleting_pair_keeps_original_answers(self):
+        case_id, _, _, pair_id = self.paired_case()
+        detail = self.store.delete_pair(pair_id)
+        self.assertEqual(detail["case"]["id"], case_id)
+        self.assertEqual(len(detail["candidates"]), 2)
+        self.assertEqual(detail["pairs"], [])
+        self.assertEqual(self.store.export(), [])
+
+    def test_data_survives_store_reopen(self):
+        case_id, _, _, _ = self.paired_case()
+        reopened = Store(self.root)
+        self.assertEqual(reopened.get_case(case_id), self.store.get_case(case_id))
+        self.assertEqual(reopened.export(), self.store.export())
+
+    def test_split_groups_all_pairs_for_same_prompt(self):
+        for index in range(24):
+            self.paired_case(prompt=f"第 {index} 个游戏关卡的库存状态。")
+        self.paired_case(prompt="第 0 个游戏关卡的库存状态。", chosen="药水没货了。")
+        self.paired_case(prompt="第 0 个游戏关卡的库存状态。", chosen="目前没有药水可出售。")
+        all_rows = self.store.export()
+        train = self.store.export(split="train", eval_ratio=0.3)
+        evaluation = self.store.export(split="eval", eval_ratio=0.3)
+        prompt_set = lambda rows: {json.dumps(row["prompt"], ensure_ascii=False) for row in rows}
+        self.assertFalse(prompt_set(train) & prompt_set(evaluation))
+        self.assertEqual(len(train) + len(evaluation), len(all_rows))
+        self.assertEqual(train, self.store.export(split="train", eval_ratio=0.3))
+        self.assertEqual(evaluation, self.store.export(split="eval", eval_ratio=0.3))
+
+    def test_import_labels_require_explicit_pair_confirmation(self):
+        result = self.store.import_items([{
+            "title": "导入样本", "prompt": "有面包吗？", "tags": ["NPC"],
+            "candidates": [
+                {"content": "有的。", "label": "good"},
+                {"content": "不知道。", "label": "bad"},
+            ],
+        }])
+        self.assertEqual(result["imported"], 1)
+        detail = self.store.get_case(result["case_ids"][0])
+        self.assertEqual({row["label"] for row in detail["candidates"]}, {"good", "bad"})
+        self.assertEqual(self.store.export(), [])
+
+    def test_pair_cannot_mix_answers_from_different_inputs(self):
+        first_id = self.new_case("库存为零。")
+        second_id = self.new_case("库存有十瓶。")
+        chosen_id = self.candidate(first_id, "已售完。", "good")
+        rejected_id = self.candidate(second_id, "已售完。", "bad")
+        with self.assertRaises(ValueError):
+            self.store.add_pair(first_id, {"chosen_id": chosen_id, "rejected_id": rejected_id})
+        self.assertEqual(self.store.export(), [])
+
+    def test_pair_requires_explicit_good_and_bad_labels(self):
+        case_id = self.new_case()
+        first_id = self.candidate(case_id, "已售完。")
+        second_id = self.candidate(case_id, "可以购买。", "bad")
+        with self.assertRaises(ValueError):
+            self.store.add_pair(case_id, {"chosen_id": first_id, "rejected_id": second_id})
+        self.assertEqual(self.store.export(), [])
+
+    def test_reversed_or_duplicate_pair_is_rejected(self):
+        case_id, chosen_id, rejected_id, _ = self.paired_case()
+        for preferred, dispreferred in [(chosen_id, rejected_id), (rejected_id, chosen_id)]:
+            with self.subTest(preferred=preferred):
+                with self.assertRaises(ValueError):
+                    self.store.add_pair(case_id, {"chosen_id": preferred, "rejected_id": dispreferred})
+        self.assertEqual(len(self.store.get_case(case_id)["pairs"]), 1)
+
+    def test_blank_or_duplicate_answer_is_rejected(self):
+        case_id = self.new_case()
+        self.candidate(case_id, "药水售完。")
+        for content in ["   ", "药水售完。"]:
+            with self.subTest(content=content):
+                with self.assertRaises(ValueError):
+                    self.store.add_candidate(case_id, {"content": content})
+        self.assertEqual(len(self.store.get_case(case_id)["candidates"]), 1)
+
+    def test_malformed_import_rolls_back_the_entire_batch(self):
+        before = self.store.stats()
+        with self.assertRaises(ValueError):
+            self.store.import_items([
+                {"title": "有效行", "prompt": "有效输入", "candidates": [{"content": "有效回答"}]},
+                {"title": "无效行", "prompt": ""},
+            ])
+        self.assertEqual(self.store.stats(), before)
+
+    def test_illegal_label_does_not_modify_existing_pair(self):
+        case_id, chosen_id, _, _ = self.paired_case()
+        with self.assertRaises(ValueError):
+            self.store.label_candidate(chosen_id, {"label": "approved"})
+        self.assertEqual(len(self.store.get_case(case_id)["pairs"]), 1)
+        self.assertEqual(len(self.store.export()), 1)
+
+    def test_same_prompt_cannot_have_duplicate_or_opposite_preference_across_cases(self):
+        self.paired_case()
+        for chosen, rejected in [
+            ("药水已经售完了。", "可以，马上给你一瓶药水。"),
+            ("可以，马上给你一瓶药水。", "药水已经售完了。"),
+        ]:
+            with self.subTest(chosen=chosen):
+                with self.assertRaises(ValueError):
+                    self.paired_case(chosen=chosen, rejected=rejected)
+        self.assertEqual(len(self.store.export()), 1)
+
+    def test_line_endings_and_outer_whitespace_do_not_break_split_grouping(self):
+        self.paired_case(prompt="游戏状态\n药水为零", system="库存规则\n只卖现货")
+        self.paired_case(prompt="  游戏状态\r\n药水为零  ", system="库存规则\r\n只卖现货\n", chosen="没有药水在售。")
+        audit = self.store.export(format="audit", eval_ratio=0.3)
+        self.assertEqual(len(audit), 2)
+        self.assertEqual(audit[0]["prompt_hash"], audit[1]["prompt_hash"])
+        self.assertEqual(audit[0]["split"], audit[1]["split"])
+
+    def test_candidate_text_and_prompt_cannot_be_changed_in_place(self):
+        case_id, chosen_id, _, _ = self.paired_case()
+        with self.assertRaises(ValueError):
+            self.store.update_case(case_id, {"prompt": "被替换的输入"})
+        with self.assertRaises(ValueError):
+            self.store.label_candidate(chosen_id, {"content": "被替换的回答"})
+        self.assertEqual(self.store.get_case(case_id)["case"]["prompt"], "药水库存为 0，可以购买药水吗？")
+        self.assertEqual(len(self.store.export()), 1)
+
+    def test_session_secret_is_not_in_public_config_or_database(self):
+        secret = "session-secret-for-test"
+        public = self.store.save_provider({
+            "name": "测试接口", "base_url": "https://unit.invalid/v1", "model": "test-model",
+            "api_key_env": "", "api_key": secret,
+        })
+        self.assertTrue(public["key_configured"])
+        self.assertNotIn(secret, json.dumps(public))
+        self.assertNotIn("api_key", public)
+        self.assertNotIn(secret, json.dumps(self.store.list_providers()))
+        with self.store.connect() as db:
+            dump = "\n".join(db.iterdump())
+        self.assertNotIn(secret, dump)
+        reopened = Store(self.root)
+        self.assertFalse(reopened.get_provider(public["id"])["key_configured"])
+
+    def test_export_preview_matches_actual_training_partitions(self):
+        self.paired_case()
+        self.new_case("未配对输入")
+        preview = self.store.export_preview(0.25)
+        self.assertEqual(preview["pairs"], len(self.store.export()))
+        self.assertEqual(preview["train_pairs"], len(self.store.export(split="train", eval_ratio=.25)))
+        self.assertEqual(preview["eval_pairs"], len(self.store.export(split="eval", eval_ratio=.25)))
+        self.assertEqual(preview["excluded_cases"], 1)
+
+    def test_local_credentials_remain_bound_to_original_provider_url_after_restart(self):
+        provider = {
+            "id": "local-bound-test", "name": "本机预置", "base_url": "https://original.invalid/v1",
+            "model": "test-model", "api_key_env": "",
+        }
+        self.store.save_provider(provider)
+        secret = "bound-local-secret"
+        (self.root / "credentials.local.json").write_text(json.dumps({
+            provider["id"]: {"api_key": secret, "base_url": provider["base_url"]},
+        }), encoding="utf-8")
+        configured = Store(self.root)
+        self.assertTrue(configured.get_provider(provider["id"])["key_configured"])
+        self.assertEqual(configured.get_provider(provider["id"], include_secret=True)["api_key"], secret)
+        self.assertNotIn(secret, json.dumps(configured.list_providers()))
+        configured.save_provider({**provider, "base_url": "https://different.invalid/v1"})
+        self.assertFalse(configured.get_provider(provider["id"])["key_configured"])
+        restarted = Store(self.root)
+        self.assertFalse(restarted.get_provider(provider["id"])["key_configured"])
+        self.assertEqual(restarted.get_provider(provider["id"], include_secret=True)["api_key"], "")
+
+
+class WorkbenchProviderTests(unittest.TestCase):
+    def provider(self):
+        return {
+            "id": "provider-test", "name": "模拟云端", "base_url": "https://unit.invalid/v1",
+            "model": "test-model", "api_key": "test-secret-never-export",
+            "temperature": 0.8, "max_tokens": 128, "timeout": 10,
+        }
+
+    def fake_opener(self, payload):
+        response = MagicMock()
+        response.__enter__.return_value = response
+        response.read.return_value = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        opener = MagicMock()
+        opener.open.return_value = response
+        return opener
+
+    def test_cloud_request_and_metadata_keep_secret_out_of_result(self):
+        opener = self.fake_opener({
+            "choices": [{"message": {"content": "药水售完了。"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 15, "completion_tokens": 4, "total_tokens": 19},
+            "unexpected_sensitive_field": "test-secret-never-export",
+        })
+        with patch("dpo_workbench.providers.urllib.request.build_opener", return_value=opener):
+            result = generate_response(self.provider(), "药水库存为 0。", "你是 NPC。")
+        request = opener.open.call_args.args[0]
+        self.assertEqual(request.full_url, "https://unit.invalid/v1/chat/completions")
+        self.assertEqual(request.get_header("Authorization"), "Bearer test-secret-never-export")
+        body = json.loads(request.data.decode("utf-8"))
+        self.assertEqual(body["messages"], [
+            {"role": "system", "content": "你是 NPC。"},
+            {"role": "user", "content": "药水库存为 0。"},
+        ])
+        self.assertEqual(result["content"], "药水售完了。")
+        self.assertEqual(result["metadata"]["usage"]["total_tokens"], 19)
+        self.assertNotIn("test-secret-never-export", json.dumps(result))
+
+    def test_provider_error_does_not_echo_response_body_or_credentials(self):
+        opener = MagicMock()
+        opener.open.side_effect = urllib.error.HTTPError(
+            "https://unit.invalid/v1/chat/completions", 401,
+            "test-secret-never-export", {}, io.BytesIO(b"test-secret-never-export"),
+        )
+        with patch("dpo_workbench.providers.urllib.request.build_opener", return_value=opener):
+            with self.assertRaises(ProviderError) as raised:
+                generate_response(self.provider(), "测试输入")
+        self.assertIn("401", str(raised.exception))
+        self.assertNotIn("test-secret-never-export", str(raised.exception))
+
+    def test_empty_or_truncated_responses_are_rejected(self):
+        for content, finish_reason in [("", "stop"), ("部分文本", "length"), (None, "stop")]:
+            with self.subTest(content=content, finish_reason=finish_reason):
+                opener = self.fake_opener({"choices": [{
+                    "message": {"content": content}, "finish_reason": finish_reason,
+                }]})
+                with patch("dpo_workbench.providers.urllib.request.build_opener", return_value=opener):
+                    with self.assertRaises(ProviderError):
+                        generate_response(self.provider(), "测试输入")
+
+    def test_remote_http_is_rejected_before_any_network_call(self):
+        provider = self.provider()
+        provider["base_url"] = "http://unit.invalid/v1"
+        with patch("dpo_workbench.providers.urllib.request.build_opener") as build:
+            with self.assertRaises(ProviderError):
+                generate_response(provider, "测试输入")
+            build.assert_not_called()
+
+    def test_generation_job_keeps_success_before_a_later_failure(self):
+        store = MagicMock()
+        store.get_case.return_value = {"case": {"prompt": "游戏输入", "system_prompt": "系统提示"}}
+        store.get_provider.return_value = self.provider()
+        manager = GenerationManager(store)
+        self.addCleanup(manager.close)
+        with patch("dpo_workbench.providers.generate_response", side_effect=[
+            {"content": "完整回答", "model": "test-model", "metadata": {}},
+            ProviderError("模型接口限流，请稍后重试。"),
+        ]):
+            job_id = manager.start("case-test", "provider-test", 2)["job_id"]
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                job = manager.get(job_id)
+                if job["status"] in ("completed", "failed"):
+                    break
+                time.sleep(0.01)
+            self.assertEqual(job["status"], "failed")
+            self.assertEqual(job["completed"], 1)
+            self.assertEqual(job["attempted"], 2)
+        store.add_candidate.assert_called_once()
+        self.assertEqual(store.add_candidate.call_args.args[1]["content"], "完整回答")
+        self.assertEqual(store.add_candidate.call_args.args[1]["source"], "cloud")
+        self.assertIn("限流", job["error"])
+
+
+class WorkbenchHTTPTests(unittest.TestCase):
+    def setUp(self):
+        from dpo_workbench.server import create_server
+
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.server = create_server(Path(self.temp.name), port=0)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self.stop_server)
+        self.port = self.server.server_address[1]
+        status, _, data = self.request("GET", "/api/bootstrap")
+        self.assertEqual(status, 200)
+        self.token = json.loads(data)["csrf_token"]
+
+    def stop_server(self):
+        self.server.manager.close()
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=3)
+
+    def request(self, method, path, body=None, token=False, headers=None):
+        request_headers = dict(headers or {})
+        if token:
+            request_headers["X-DPO-Token"] = self.token
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            request_headers.setdefault("Content-Type", "application/json")
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            connection.request(method, path, body=body, headers=request_headers)
+            response = connection.getresponse()
+            return response.status, dict(response.getheaders()), response.read()
+        finally:
+            connection.close()
+
+    def test_write_requires_csrf_token(self):
+        status, _, _ = self.request("POST", "/api/cases", {"prompt": "游戏输入"})
+        self.assertEqual(status, 403)
+        self.assertEqual(self.server.store.stats()["cases"], 0)
+
+    def test_external_origin_and_host_are_rejected(self):
+        status, _, _ = self.request("POST", "/api/cases", {"prompt": "游戏输入"}, token=True,
+                                    headers={"Origin": "https://untrusted.example"})
+        self.assertEqual(status, 403)
+        status, _, _ = self.request("GET", "/api/bootstrap", headers={"Host": "untrusted.example"})
+        self.assertEqual(status, 403)
+        self.assertEqual(self.server.store.stats()["cases"], 0)
+
+    def test_invalid_json_does_not_write_partial_data(self):
+        status, _, data = self.request("POST", "/api/cases", body=b'{"prompt":', token=True,
+                                      headers={"Content-Type": "application/json"})
+        self.assertEqual(status, 400)
+        self.assertIn("error", json.loads(data))
+        self.assertEqual(self.server.store.stats()["cases"], 0)
+
+    def test_manual_collection_and_export_round_trip(self):
+        status, _, data = self.request("POST", "/api/cases", {
+            "title": "API 流程", "prompt": "初始库存为零", "system_prompt": "根据库存回答",
+        }, token=True)
+        self.assertIn(status, (200, 201))
+        case_id = json.loads(data)["case"]["id"]
+        ids = []
+        for content, label in [("药水售完", "good"), ("可以购买药水", "bad")]:
+            status, _, data = self.request("POST", f"/api/cases/{case_id}/candidates", {
+                "content": content, "label": label,
+            }, token=True)
+            self.assertIn(status, (200, 201))
+            ids.append(next(c["id"] for c in json.loads(data)["candidates"] if c["content"] == content))
+        status, _, _ = self.request("POST", f"/api/cases/{case_id}/pairs", {
+            "chosen_id": ids[0], "rejected_id": ids[1], "note": "库存一致性",
+        }, token=True)
+        self.assertIn(status, (200, 201))
+        status, headers, data = self.request("GET", "/api/export?format=trl&split=all&eval_ratio=0.1")
+        self.assertEqual(status, 200)
+        self.assertIn("attachment", headers.get("Content-Disposition", ""))
+        rows = [json.loads(line) for line in data.decode("utf-8").splitlines() if line]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["chosen"], [{"role": "assistant", "content": "药水售完"}])
+        self.assertEqual(rows[0]["rejected"], [{"role": "assistant", "content": "可以购买药水"}])
+
+    def test_provider_response_identifies_new_item_with_duplicate_name_and_model(self):
+        provider = {"name": "同名教师模型", "model": "same-model", "api_key_env": ""}
+        status, _, first_data = self.request("POST", "/api/providers", {
+            **provider, "base_url": "https://first.invalid/v1",
+        }, token=True)
+        self.assertEqual(status, 200)
+        first = json.loads(first_data)["provider"]
+        status, _, second_data = self.request("POST", "/api/providers", {
+            **provider, "base_url": "https://second.invalid/v1",
+        }, token=True)
+        self.assertEqual(status, 200)
+        response = json.loads(second_data)
+        second = response["provider"]
+        self.assertNotEqual(first["id"], second["id"])
+        self.assertEqual(second["base_url"], "https://second.invalid/v1")
+        self.assertEqual(second, next(item for item in response["providers"] if item["id"] == second["id"]))
+        self.assertEqual(len(response["providers"]), 2)
+        self.assertEqual(self.server.store.get_provider(first["id"])["base_url"], "https://first.invalid/v1")
+
+
+if __name__ == "__main__":
+    unittest.main()

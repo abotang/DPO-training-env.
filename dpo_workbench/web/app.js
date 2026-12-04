@@ -1,0 +1,1090 @@
+"use strict";
+
+const $ = (selector, root = document) => root.querySelector(selector);
+const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
+const state = {
+  token: "", cases: [], providers: [], stats: {}, activeId: null, requestedId: null, detail: null,
+  filter: "all", query: "", notes: new Map(), jobs: new Map(), selectionVersion: 0,
+  exportPreview: null, exportPreviewVersion: 0, bootstrapVersion: 0, pendingCandidates: new Set(), pendingPairCases: new Set(),
+  view: "capture", snapshots: [], templates: [], middleware: null, snapshot: null,
+  snapshotRequestedId: null, snapshotVersion: 0, creatingSnapshotCase: false,
+  capturing: false, initialAnalyzing: false,
+};
+const labels = { good: "好", bad: "差", neutral: "待定", pending: "待标注" };
+const demoSample = {
+  title: "游戏商店 NPC · 新手购买建议",
+  system_prompt: "你是一款虚构冒险游戏中的商店 NPC。语气友好，建议应符合玩家当前金币和物品价格，不编造折扣。",
+  prompt: "玩家刚进入新手村，有 30 金币。商店出售：恢复药水 10 金币、皮靴 25 金币、旅行背包 40 金币。玩家希望先熟悉村庄，并留一些金币。请以商店 NPC 的口吻给出简短建议。",
+  tags: ["游戏 NPC", "示例数据"],
+  candidates: [
+    { content: "欢迎来到新手村！先带上一瓶 10 金币的恢复药水吧，这样还剩 20 金币。你可以轻装逛逛村庄，等弄清楚自己的需要，再回来挑选装备。", source: "manual", model: "示例回答 A", label: "good", note: "预算计算正确，符合探索需求，并保留了金币。" },
+    { content: "欢迎！建议先购买 40 金币的旅行背包，再花 25 金币买皮靴。这样装备齐全，手里还会剩下 20 金币。", source: "manual", model: "示例回答 B", label: "bad", note: "购买总价超过现有金币，余额计算也不正确。" },
+  ],
+};
+
+function node(tag, className, text) {
+  const el = document.createElement(tag);
+  if (className) el.className = className;
+  if (text !== undefined) el.textContent = text;
+  return el;
+}
+
+function icon(name) {
+  const el = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  el.setAttribute("aria-hidden", "true");
+  const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+  use.setAttribute("href", `#i-${name}`);
+  el.append(use);
+  return el;
+}
+
+function errorMessage(data, fallback) {
+  if (typeof data.error === "string") return data.error;
+  if (data.error && typeof data.error.message === "string") return data.error.message;
+  if (typeof data.message === "string") return data.message;
+  return fallback;
+}
+
+async function api(path, { method = "GET", body } = {}) {
+  const headers = { Accept: "application/json" };
+  if (method !== "GET") headers["X-DPO-Token"] = state.token;
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  let response;
+  try {
+    response = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), cache: "no-store" });
+  } catch (_) {
+    throw new Error("无法连接本地服务，请确认启动窗口仍在运行。尚未保存的内容仍保留在当前页面。");
+  }
+  let data;
+  try { data = await response.json(); }
+  catch (_) { throw new Error(`服务返回了无法读取的结果（HTTP ${response.status}）。`); }
+  if (!response.ok) throw new Error(errorMessage(data, `请求失败（HTTP ${response.status}）`));
+  return data;
+}
+
+function toast(message, type = "success") {
+  const el = node("div", `toast ${type}`, message);
+  $("#toast-region").append(el);
+  setTimeout(() => el.remove(), type === "error" ? 7000 : 4000);
+}
+
+async function busy(button, task, errorTarget) {
+  if (button.disabled) return;
+  button.disabled = true;
+  button.setAttribute("aria-busy", "true");
+  if (errorTarget) errorTarget.textContent = "";
+  try { return await task(); }
+  catch (error) {
+    if (errorTarget) errorTarget.textContent = error.message;
+    else toast(error.message, "error");
+  } finally {
+    button.disabled = false;
+    button.removeAttribute("aria-busy");
+  }
+}
+
+function showDialog(id) {
+  const dialog = $(id);
+  $$(".form-error", dialog).forEach(el => { el.textContent = ""; });
+  dialog.showModal();
+}
+
+function dateLabel(value) {
+  if (!value) return "刚刚";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? String(value).slice(0, 10) : date.toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit" });
+}
+
+function candidateName(candidate, index) {
+  if (!candidate) return "回答已不可用";
+  return `${index >= 0 && index < 26 ? String.fromCharCode(65 + index) : `#${index + 1}`} · ${candidate.model || (candidate.source === "manual" ? "手动录入" : candidate.source || "候选回答")}`;
+}
+
+async function refreshBootstrap() {
+  const version = ++state.bootstrapVersion;
+  const data = await api("/api/bootstrap");
+  if (version !== state.bootstrapVersion) return;
+  state.token = data.csrf_token || state.token;
+  state.cases = data.cases || [];
+  state.providers = data.providers || [];
+  state.stats = data.stats || {};
+  state.snapshots = data.snapshots || [];
+  state.templates = data.templates || [];
+  state.middleware = data.middleware || null;
+  for (const key of ["cases", "candidates", "pending", "pairs"]) {
+    $(`#stat-${key}`).textContent = Number(state.stats[key] || 0).toLocaleString("zh-CN");
+  }
+  $("#connection-error").classList.add("hidden");
+  renderCaseList();
+  renderProviderSelect();
+  renderCaptureControls();
+}
+
+function renderCaseList() {
+  const list = $("#case-list");
+  list.replaceChildren();
+  const query = state.query.toLocaleLowerCase();
+  const cases = state.cases.filter(item => {
+    if (state.filter === "pending" && !(Number(item.pending_count) > 0 || !Number(item.pair_count))) return false;
+    if (state.filter === "ready" && !Number(item.pair_count)) return false;
+    return !query || [item.title, item.prompt, item.system_prompt, item.context?.scenario_name, item.context?.scenario_time, item.context?.phase_name, ...(item.tags || [])].join(" ").toLocaleLowerCase().includes(query);
+  });
+  if (!cases.length) list.append(node("p", "sidebar-empty", state.cases.length ? "没有符合筛选条件的样本" : "创建第一个初始状态，开始积累数据。"));
+  for (const item of cases) {
+    const button = node("button", `case-item${state.activeId === item.id ? " active" : ""}`);
+    button.type = "button";
+    button.dataset.caseId = item.id;
+    button.setAttribute("aria-current", state.activeId === item.id ? "true" : "false");
+    button.title = item.title;
+    button.append(node("span", "case-item-title", item.title));
+    const meta = node("span", "case-item-meta");
+    meta.append(node("span", "", `${Number(item.candidate_count || 0)} 份回答`), node("span", "", dateLabel(item.updated_at || item.created_at)));
+    const count = node("span", `case-item-count${item.pair_count ? " ready" : ""}`);
+    count.append(icon(item.pair_count ? "check" : "pair"), document.createTextNode(`${item.pair_count || 0} 对`));
+    meta.append(count);
+    button.append(meta);
+    if (item.context) {
+      const context = node("span", "case-item-context");
+      if (item.context.scenario_time) context.append(node("span", "", item.context.scenario_time));
+      if (item.context.phase_name) context.append(node("span", "", item.context.phase_name));
+      button.append(context);
+    }
+    list.append(button);
+  }
+}
+
+async function selectCase(id, { keepInputs = false } = {}) {
+  const version = ++state.selectionVersion;
+  state.requestedId = id;
+  const changed = state.activeId !== id;
+  let detail;
+  try { detail = await api(`/api/cases/${encodeURIComponent(id)}`); }
+  catch (error) {
+    if (version === state.selectionVersion) state.requestedId = state.activeId;
+    throw error;
+  }
+  if (version !== state.selectionVersion) return;
+  state.activeId = id;
+  state.detail = detail;
+  if (!keepInputs) state.view = "annotate";
+  if (changed || !keepInputs) {
+    $("#chosen-select").value = "";
+    $("#rejected-select").value = "";
+    $("#pair-note").value = "";
+  }
+  try { localStorage.setItem("dpo-active-case", id); } catch (_) { /* Browser storage is optional. */ }
+  renderCaseList();
+  renderDetail();
+}
+
+async function refreshCase(id = state.activeId) {
+  const selectionVersion = state.selectionVersion;
+  await refreshBootstrap();
+  if (id && state.activeId === id && state.requestedId === id && selectionVersion === state.selectionVersion) await selectCase(id, { keepInputs: true });
+}
+
+function renderDetail() {
+  const detail = state.detail;
+  setView(state.view);
+  if (!detail) return;
+  const item = detail.case;
+  $("#case-title").textContent = item.title;
+  $("#case-tags").replaceChildren(...(item.tags || []).map(tag => node("span", "tag", tag)));
+  renderCaseContext(detail.context || item.context);
+  $("#copy-case").classList.toggle("hidden", Boolean(detail.context || item.context));
+  $("#prompt-content").textContent = item.prompt;
+  $("#system-content").textContent = item.system_prompt || "";
+  $("#system-container").classList.toggle("hidden", !item.system_prompt);
+  const candidates = detail.candidates || [];
+  $("#candidate-count").textContent = candidates.length;
+  const cards = $("#candidates");
+  cards.replaceChildren();
+  if (!candidates.length) cards.append(node("div", "candidate-empty", "这个样本还没有回答。选择模型开始采集，或手动录入已有回答。"));
+  candidates.forEach((candidate, index) => cards.append(renderCandidate(candidate, index)));
+  updatePairSelects();
+  renderPairs();
+  renderGenerationStatus();
+}
+
+function renderCandidate(candidate, index) {
+  const card = node("article", `candidate-card label-${candidate.label || "pending"}`);
+  card.dataset.candidateId = candidate.id;
+  const header = node("div", "candidate-header");
+  header.append(node("span", "candidate-letter", index < 26 ? String.fromCharCode(65 + index) : String(index + 1)));
+  const source = node("div", "candidate-source");
+  const name = candidate.model || (candidate.source === "manual" ? "手动录入" : candidate.source || "候选回答");
+  const title = node("strong", "", name);
+  title.title = name;
+  source.append(title, node("small", "", `${candidate.source === "manual" ? "手动录入" : "模型采集"} · ${dateLabel(candidate.created_at)}`));
+  header.append(source, node("span", `label-badge badge-${candidate.label || "pending"}`, labels[candidate.label] || labels.pending));
+  card.append(header, node("pre", "candidate-content", candidate.content));
+  const footer = node("div", "candidate-footer");
+  const actions = node("div", "label-actions");
+  actions.setAttribute("aria-label", `评价回答 ${index + 1}`);
+  for (const key of ["good", "bad", "neutral", "pending"]) {
+    const button = node("button", `label-action ${key}${candidate.label === key ? " active" : ""}`);
+    button.type = "button";
+    button.dataset.label = key;
+    button.setAttribute("aria-pressed", candidate.label === key ? "true" : "false");
+    if (key === "good" || key === "bad") button.append(icon(key === "good" ? "check" : "close"));
+    button.append(document.createTextNode(labels[key]));
+    actions.append(button);
+  }
+  const noteRow = node("div", "candidate-note-row");
+  const input = node("textarea");
+  input.value = state.notes.has(candidate.id) ? state.notes.get(candidate.id) : (candidate.note || "");
+  input.placeholder = "评价依据：态势解读是否准确、方案是否有输入依据、是否依赖固定位置…";
+  input.title = input.placeholder;
+  input.maxLength = 10000;
+  input.setAttribute("aria-label", `回答 ${index + 1} 的标注原因`);
+  const save = node("button", "save-note", "保存备注");
+  save.type = "button";
+  noteRow.append(input, save);
+  footer.append(actions, noteRow);
+  card.append(footer);
+  if (state.pendingCandidates.has(candidate.id)) $$("button, textarea", card).forEach(control => { control.disabled = true; });
+  return card;
+}
+
+function setCandidateBusy(id, value) {
+  if (value) state.pendingCandidates.add(id);
+  else state.pendingCandidates.delete(id);
+  $$("[data-candidate-id]").filter(card => card.dataset.candidateId === id).forEach(card => {
+    $$("button, textarea", card).forEach(control => { control.disabled = value; });
+  });
+}
+
+function updatePairSelects() {
+  const candidates = state.detail?.candidates || [];
+  for (const [selector, label, placeholder] of [["#chosen-select", "good", "选择一份「好」回答"], ["#rejected-select", "bad", "选择一份「差」回答"]]) {
+    const select = $(selector);
+    const previous = select.value;
+    select.replaceChildren(new Option(placeholder, ""));
+    candidates.forEach((candidate, index) => {
+      if (candidate.label === label) select.add(new Option(candidateName(candidate, index), candidate.id));
+    });
+    if ([...select.options].some(option => option.value === previous)) select.value = previous;
+    else if (select.options.length === 2) select.selectedIndex = 1;
+  }
+  updatePairButton();
+}
+
+function updatePairButton() {
+  $("#save-pair").disabled = state.pendingPairCases.has(state.activeId) || !$("#chosen-select").value || !$("#rejected-select").value;
+}
+
+function renderPairs() {
+  const pairs = state.detail?.pairs || [];
+  const candidates = state.detail?.candidates || [];
+  const container = $("#saved-pairs");
+  container.replaceChildren();
+  $("#pair-count").textContent = pairs.length;
+  if (!pairs.length) container.append(node("p", "saved-pair-empty", "暂未确认偏好对。标记一份好回答和一份差回答后，即可在上方确认配对。"));
+  pairs.forEach(pair => {
+    const chosenIndex = candidates.findIndex(item => item.id === pair.chosen_id);
+    const rejectedIndex = candidates.findIndex(item => item.id === pair.rejected_id);
+    const row = node("div", "saved-pair");
+    row.append(icon("check"));
+    const info = node("div", "saved-pair-info");
+    const title = node("div", "saved-pair-title");
+    title.append(node("strong", "", candidateName(candidates[chosenIndex], chosenIndex)), document.createTextNode("  优于  "), node("span", "rejected-name", candidateName(candidates[rejectedIndex], rejectedIndex)));
+    info.append(title);
+    if (pair.note) info.append(node("div", "saved-pair-note", pair.note));
+    row.append(info);
+    const remove = node("button", "remove-pair", "撤销配对");
+    remove.type = "button";
+    remove.dataset.pairId = pair.id;
+    row.append(remove);
+    container.append(row);
+  });
+}
+
+function renderProviderSelect() {
+  const select = $("#generate-provider");
+  const previous = select.value;
+  select.replaceChildren();
+  if (!state.providers.length) select.add(new Option("请先在「模型配置」中添加接口", ""));
+  else state.providers.forEach(provider => select.add(new Option(`${provider.name} · ${provider.model}`, provider.id)));
+  if (state.providers.some(provider => provider.id === previous)) select.value = previous;
+  const initialSelect = $("#initial-provider");
+  const previousInitial = initialSelect.value;
+  initialSelect.replaceChildren();
+  if (!state.providers.length) initialSelect.add(new Option("请先在「模型配置」中添加接口", ""));
+  else state.providers.forEach(provider => initialSelect.add(new Option(`${provider.name} · ${provider.model}`, provider.id)));
+  if (state.providers.some(provider => provider.id === previousInitial)) initialSelect.value = previousInitial;
+  updateCaptureActionButtons();
+  renderGenerationStatus();
+}
+
+function renderGenerationStatus() {
+  const banner = $("#generation-status");
+  const jobs = [...state.jobs.values()].filter(job => job.case_id === state.activeId);
+  const running = jobs.some(job => ["queued", "running"].includes(job.status));
+  $("#generate").disabled = !state.providers.length || !state.activeId || running;
+  if (!jobs.length) { banner.classList.add("hidden"); return; }
+  const job = jobs[jobs.length - 1];
+  banner.classList.remove("hidden");
+  const errors = job.errors || [];
+  banner.classList.toggle("failed", job.status === "failed" || errors.length > 0);
+  const progress = `${job.completed || 0} / ${job.total || 0}`;
+  if (["queued", "running"].includes(job.status)) banner.textContent = `正在采集候选回答（已保存 ${progress}）… 你可以继续浏览和标注其他样本。`;
+  else {
+    const messages = errors.map(item => typeof item === "string" ? item : (item.message || item.error || "请求失败"));
+    banner.textContent = `采集${job.status === "failed" ? "结束，存在失败请求" : "完成"}，已保存 ${progress} 份回答。${job.error ? `\n${job.error}` : ""}${messages.length ? `\n${messages.join("\n")}` : ""}`;
+  }
+}
+
+async function pollJob(id) {
+  let failureCount = 0;
+  let lastCompleted = 0;
+  while (true) {
+    await new Promise(resolve => setTimeout(resolve, 1300));
+    let job;
+    try {
+      job = await api(`/api/jobs/${encodeURIComponent(id)}`);
+      failureCount = 0;
+    } catch (error) {
+      failureCount += 1;
+      if (failureCount < 4) continue;
+      const previous = state.jobs.get(id);
+      state.jobs.set(id, { ...previous, status: "failed", error: "状态查询中断。已生成的回答仍保存在本地；刷新页面后查看结果。" });
+      renderGenerationStatus();
+      toast(error.message, "error");
+      return;
+    }
+    state.jobs.set(id, job);
+    renderGenerationStatus();
+    const finished = !["queued", "running"].includes(job.status);
+    if (job.completed !== lastCompleted || finished) {
+      lastCompleted = job.completed;
+      try { await refreshCase(job.case_id); } catch (error) { toast(error.message, "error"); }
+    }
+    if (finished) {
+      const successful = job.status === "completed" && !(job.errors || []).length;
+      toast(`模型采集结束，已保存 ${job.completed || 0} 份回答。`, successful ? "success" : "error");
+      return;
+    }
+  }
+}
+
+function resetProviderForm(provider = null) {
+  const form = $("#provider-form");
+  form.reset();
+  for (const key of ["id", "name", "base_url", "model", "api_key_env", "temperature", "max_tokens", "timeout"]) {
+    if (provider && provider[key] !== undefined) form.elements[key].value = provider[key];
+  }
+  if (!provider) {
+    form.elements.id.value = "";
+    form.elements.api_key_env.value = "DPO_API_KEY";
+  }
+  form.elements.api_key.value = "";
+  $(".form-error", form).textContent = "";
+  $("#provider-key-status").textContent = provider ? (provider.key_configured ? "密钥已配置" : "未配置密钥；无需鉴权的本地接口可留空") : "";
+  renderProviderList();
+}
+
+function renderProviderList() {
+  const container = $("#provider-list");
+  container.replaceChildren();
+  if (!state.providers.length) container.append(node("p", "provider-empty", "还没有模型接口。保存后即可在样本中采集回答。"));
+  state.providers.forEach(provider => {
+    const item = node("div", `provider-item${$("#provider-form").elements.id.value === provider.id ? " active" : ""}`);
+    const select = node("button");
+    select.type = "button";
+    select.dataset.providerId = provider.id;
+    select.append(node("strong", "", provider.name), node("small", "", provider.model));
+    const remove = node("button", "provider-delete");
+    remove.type = "button";
+    remove.dataset.removeProviderId = provider.id;
+    remove.setAttribute("aria-label", `删除接口 ${provider.name}`);
+    remove.title = "删除接口配置";
+    remove.append(icon("close"));
+    item.append(select, remove);
+    container.append(item);
+  });
+}
+
+function openNewCase(copy = false) {
+  const form = $("#case-form");
+  form.reset();
+  if (copy && state.detail) {
+    const item = state.detail.case;
+    form.elements.title.value = `${item.title.slice(0, 156)}（副本）`;
+    form.elements.prompt.value = item.prompt;
+    form.elements.system_prompt.value = item.system_prompt || "";
+    form.elements.tags.value = (item.tags || []).join(", ");
+  }
+  showDialog("#case-dialog");
+}
+
+function parseImport(text) {
+  if (!text.trim()) throw new Error("请选择文件或粘贴 JSON / JSONL 内容。");
+  let parsed;
+  try { parsed = JSON.parse(text); }
+  catch (_) {
+    parsed = text.split(/\r?\n/).flatMap((line, index) => {
+      if (!line.trim()) return [];
+      try { return [JSON.parse(line)]; }
+      catch (_) { throw new Error(`第 ${index + 1} 行不是有效的 JSON。JSONL 的每行需要是一个完整样本。`); }
+    });
+  }
+  const items = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.items) ? parsed.items : [parsed]);
+  if (!items.length) throw new Error("文件中没有样本。");
+  items.forEach((item, index) => {
+    if (!item || typeof item !== "object" || typeof item.prompt !== "string" || !item.prompt.trim()) throw new Error(`第 ${index + 1} 个样本缺少非空的 prompt 文本。`);
+  });
+  return items;
+}
+
+function saveBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const anchor = node("a");
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.append(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+async function updateExportPreview() {
+  const version = ++state.exportPreviewVersion;
+  const ratio = $("#export-ratio").value;
+  const preview = $("#export-preview");
+  state.exportPreview = null;
+  preview.textContent = "正在统计…";
+  $("#export-error").textContent = "";
+  updateExportButtons();
+  try {
+    const data = await api(`/api/export/preview?eval_ratio=${encodeURIComponent(ratio)}`);
+    if (version !== state.exportPreviewVersion || ratio !== $("#export-ratio").value) return;
+    state.exportPreview = data;
+    preview.replaceChildren();
+    for (const [label, value] of [["已确认偏好对", data.pairs], ["训练集", data.train_pairs], ["验证集", data.eval_pairs], ["独立分组", data.groups], ["尚未配对的样本", data.excluded_cases]]) {
+      const item = node("div");
+      item.append(node("strong", "", String(value ?? 0)), node("small", "", label));
+      preview.append(item);
+    }
+    if (Number(data.groups) < 2 && Number(data.pairs) > 0) preview.append(node("p", "export-preview-note", "当前只有一个分组，尚不能用于独立泛化验证。"));
+    updateExportButtons();
+  } catch (error) {
+    if (version !== state.exportPreviewVersion || ratio !== $("#export-ratio").value) return;
+    preview.textContent = "统计暂不可用，请重新选择比例或重新打开导出窗口。";
+    $("#export-error").textContent = error.message;
+  }
+}
+
+function updateExportButtons() {
+  $("#export-ratio").disabled = false;
+  $$("[data-export]").forEach(button => {
+    const split = button.dataset.export;
+    const count = split === "train" ? state.exportPreview?.train_pairs : split === "eval" ? state.exportPreview?.eval_pairs : state.exportPreview?.pairs;
+    button.disabled = !count;
+  });
+}
+
+async function downloadExport(split) {
+  const format = $("#export-format").value;
+  const ratio = $("#export-ratio").value;
+  const response = await fetch(`/api/export?format=${format}&split=${split}&eval_ratio=${encodeURIComponent(ratio)}`, { cache: "no-store" });
+  if (!response.ok) {
+    let data = {};
+    try { data = await response.json(); } catch (_) { /* Show HTTP fallback. */ }
+    throw new Error(errorMessage(data, `导出失败（HTTP ${response.status}）。`));
+  }
+  const disposition = response.headers.get("Content-Disposition") || "";
+  const match = /filename="?([^";]+)"?/i.exec(disposition);
+  const filename = match?.[1] || `dpo_${format}_${split}.${format === "llamafactory" ? "json" : "jsonl"}`;
+  saveBlob(await response.blob(), filename);
+  toast("数据已准备好下载。");
+}
+
+function setView(view) {
+  state.view = view;
+  const capture = view === "capture";
+  $("#capture-workspace").classList.toggle("hidden", !capture);
+  $("#workspace").classList.toggle("hidden", capture || !state.detail);
+  $("#empty-workspace").classList.toggle("hidden", capture || Boolean(state.detail));
+  $("#view-breadcrumb").textContent = capture ? "态势采集" : "偏好标注";
+  for (const [selector, active] of [["#tab-capture", capture], ["#tab-annotate", !capture]]) {
+    $(selector).classList.toggle("active", active);
+    $(selector).setAttribute("aria-pressed", active ? "true" : "false");
+  }
+}
+
+function timeText(value, local = false) {
+  if (value === null || value === undefined || value === "") return "未提供";
+  if (!local) return String(value);
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString("zh-CN", { hour12: false });
+}
+
+function elapsedText(value) {
+  if (value === null || value === undefined || value === "" || !Number.isFinite(Number(value))) return "未知（缺少开始时间）";
+  let seconds = Math.floor(Number(value));
+  if (seconds < 0) return "时间早于想定开始";
+  const days = Math.floor(seconds / 86400);
+  seconds %= 86400;
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  return `${days ? `${days} 天 ` : ""}${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`;
+}
+
+function contextCell(label, value, className = "") {
+  const cell = node("div", `context-cell ${className}`);
+  cell.append(node("small", "", label), node("strong", "", value));
+  return cell;
+}
+
+function renderCaseContext(context) {
+  const container = $("#case-context");
+  container.classList.toggle("hidden", !context);
+  container.replaceChildren();
+  if (!context) return;
+  container.append(
+    contextCell("想定名称", context.scenario_name || "未命名想定"),
+    contextCell("想定时间 · 已冻结", timeText(context.scenario_time)),
+    contextCell("阶段 / 模板版本", `${context.phase_name || "自定义阶段"} · v${context.template_version ?? "—"}`),
+    contextCell("想定已经过", elapsedText(context.elapsed_seconds)),
+    contextCell("本机采集时间", timeText(context.received_at, true)),
+    contextCell("时间来源", context.time_source || "未提供"),
+    contextCell("想定 / 变体分组", context.generalization_group || "按想定信息自动分组"),
+  );
+}
+
+function renderCaptureControls() {
+  const snapshotSelect = $("#snapshot-select");
+  const previousSnapshot = snapshotSelect.value || state.snapshotRequestedId || state.snapshot?.id;
+  snapshotSelect.replaceChildren(new Option(state.snapshots.length ? "请选择一个已保存时间快照" : "尚无态势快照", ""));
+  for (const snapshot of state.snapshots) snapshotSelect.add(new Option(`${snapshot.scenario_time || "时间未知"} · ${snapshot.scenario_name || "未命名想定"}`, snapshot.id));
+  if (state.snapshots.some(snapshot => snapshot.id === previousSnapshot)) snapshotSelect.value = previousSnapshot;
+  $("#snapshot-count").textContent = state.snapshots.length;
+  $("#middleware-endpoint").textContent = state.middleware?.ws_url ? `${state.middleware.ws_url} · 待手动采集` : "请先设置中间件连接，或离线导入态势 JSON";
+  const templateSelect = $("#phase-template");
+  const previousTemplate = templateSelect.value;
+  templateSelect.replaceChildren(new Option("请选择阶段模板", ""));
+  for (const template of state.templates) templateSelect.add(new Option(`${template.name} · v${template.version}`, template.id));
+  if (state.templates.some(template => template.id === previousTemplate)) templateSelect.value = previousTemplate;
+  else if (state.templates.length) { templateSelect.value = state.templates[0].id; applyPhaseTemplate(); }
+  updatePhaseVersion();
+  updateSnapshotCreateButton();
+  updateCaptureActionButtons();
+}
+
+function updatePhaseVersion() {
+  const template = state.templates.find(item => item.id === $("#phase-template").value);
+  $("#phase-version").textContent = template ? `模板 v${template.version} · 可调整本次输入，或点击“载入模板”恢复。` : "请先在“管理阶段模板”中添加模板。";
+  $("#apply-template").disabled = !template;
+}
+
+function applyPhaseTemplate() {
+  const template = state.templates.find(item => item.id === $("#phase-template").value);
+  if (template) {
+    const form = $("#snapshot-case-form");
+    form.elements.system_prompt.value = template.system_prompt || "";
+    form.elements.instruction.value = template.instruction || "";
+  }
+  updatePhaseVersion();
+  updateSnapshotCreateButton();
+  updateCaptureActionButtons();
+}
+
+function updateCaptureActionButtons() {
+  const pending = state.capturing || state.initialAnalyzing;
+  $("#capture-now").disabled = pending;
+  const configured = Boolean(state.providers.length && $("#initial-provider").value);
+  const prompted = Boolean($("#phase-template").value && $("#snapshot-case-form").elements.instruction.value.trim());
+  $("#initial-analyze").disabled = pending || !configured || !prompted;
+  $("#initial-analysis-hint").textContent = !configured ? "尚未配置分析模型，请先在右上角“模型配置”中添加接口。" : !prompted ? "请在下方选择阶段模板并填写本次任务提示词。" : "一键分析始终先校验未推演初始态势；校验失败时不会创建样本或请求模型。";
+}
+
+function snapshotCaseBody(form, snapshotId) {
+  const body = Object.fromEntries(new FormData(form));
+  body.snapshot_id = snapshotId;
+  body.template_id = $("#phase-template").value;
+  body.tags = body.tags.split(/[,，]/).map(tag => tag.trim()).filter(Boolean);
+  if (!body.title.trim()) delete body.title;
+  return body;
+}
+
+function updateSnapshotCreateButton() {
+  $("#create-from-snapshot").disabled = state.creatingSnapshotCase || !state.snapshot || state.snapshotRequestedId !== state.snapshot.id || !$("#phase-template").value;
+}
+
+function renderSnapshot() {
+  const snapshot = state.snapshot;
+  $("#snapshot-detail").classList.toggle("hidden", !snapshot);
+  $("#snapshot-empty").classList.toggle("hidden", Boolean(snapshot));
+  updateSnapshotCreateButton();
+  if (!snapshot) return;
+  const meta = $("#snapshot-meta");
+  meta.replaceChildren(
+    contextCell("想定名称", snapshot.scenario_name || "未命名想定", "wide"),
+    contextCell("想定时间 · 游戏时间", timeText(snapshot.scenario_time), "wide time-main"),
+    contextCell("想定已经过", elapsedText(snapshot.elapsed_seconds)),
+    contextCell("想定开始时间", timeText(snapshot.start_time)),
+    contextCell("本机采集时间", timeText(snapshot.received_at, true), "wide"),
+    contextCell("时间来源", snapshot.time_source || "未提供"),
+    contextCell("态势来源", snapshot.source === "manual" ? "离线导入" : snapshot.source === "middleware.initial" ? "中间件 · 未推演初始态势（已校验）" : (snapshot.source || "中间件")),
+  );
+  if (snapshot.time_before || snapshot.time_after) meta.append(contextCell("读取前 / 后的想定时间", `${timeText(snapshot.time_before)} → ${timeText(snapshot.time_after)}`, "wide"));
+  if (snapshot.scenario_id) meta.append(contextCell("想定 ID", snapshot.scenario_id, "wide"));
+  meta.append(contextCell("想定 / 变体分组", snapshot.generalization_group || "按想定信息自动分组", "wide"));
+  const json = JSON.stringify(snapshot.situation, null, 2);
+  $("#snapshot-json").textContent = json;
+  $("#snapshot-json-size").textContent = `${json.length.toLocaleString("zh-CN")} 字符`;
+}
+
+function acceptSnapshot(snapshot) {
+  ++state.snapshotVersion;
+  state.snapshotRequestedId = snapshot.id;
+  state.snapshot = snapshot;
+  if (!state.snapshots.some(item => item.id === snapshot.id)) state.snapshots.unshift(snapshot);
+  renderCaptureControls();
+  $("#snapshot-select").value = snapshot.id;
+  $("#snapshot-loading").classList.add("hidden");
+  renderSnapshot();
+}
+
+async function selectSnapshot(id) {
+  const version = ++state.snapshotVersion;
+  state.snapshotRequestedId = id;
+  state.snapshot = null;
+  renderSnapshot();
+  if (!id) { $("#snapshot-loading").classList.add("hidden"); return; }
+  $("#snapshot-loading").classList.remove("hidden");
+  try {
+    const data = await api(`/api/snapshots/${encodeURIComponent(id)}`);
+    if (version !== state.snapshotVersion || $("#snapshot-select").value !== id) return;
+    state.snapshot = data.snapshot;
+    renderSnapshot();
+  } catch (error) {
+    if (version === state.snapshotVersion) toast(error.message, "error");
+  } finally {
+    if (version === state.snapshotVersion) $("#snapshot-loading").classList.add("hidden");
+  }
+}
+
+function renderTemplateList() {
+  const container = $("#template-list");
+  container.replaceChildren();
+  for (const template of state.templates) {
+    const button = node("button", `template-list-item${$("#template-form").elements.id.value === template.id ? " active" : ""}`);
+    button.type = "button";
+    button.dataset.templateId = template.id;
+    button.append(node("strong", "", template.name), node("small", "", `版本 ${template.version}`));
+    container.append(button);
+  }
+  if (!state.templates.length) container.append(node("p", "provider-empty", "还没有阶段模板，请先创建。"));
+}
+
+function resetTemplateForm(template = null) {
+  const form = $("#template-form");
+  form.reset();
+  form.elements.id.value = template?.id || "";
+  for (const key of ["name", "system_prompt", "instruction"]) form.elements[key].value = template?.[key] || "";
+  $("#template-edit-version").textContent = template ? `当前版本 v${template.version} · 保存修改后产生新版本` : "新模板从版本 1 开始";
+  $(".form-error", form).textContent = "";
+  renderTemplateList();
+}
+
+function autoFillSnapshotFields() {
+  const form = $("#snapshot-import-form");
+  let parsed;
+  try { parsed = JSON.parse(form.elements.situation.value); } catch (_) { return; }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+  const scenario = parsed.scenario && typeof parsed.scenario === "object" ? parsed.scenario : {};
+  const inferred = {
+    scenario_name: parsed.scenario_name ?? scenario.name ?? parsed.ScenarioName,
+    scenario_id: parsed.scenario_id ?? scenario.guid ?? scenario.id ?? parsed.ScenarioGuid ?? parsed.ScenarioID,
+    scenario_time: scenario.current_time ?? scenario.scenario_time ?? parsed.CurrentTime ?? parsed.scenario_time ?? scenario.start_time,
+    start_time: scenario.initial_time ?? parsed.StartTime ?? parsed.ScenarioStartTime ?? parsed.InitialTime ?? parsed.start_time,
+  };
+  for (const key of ["scenario_name", "scenario_id", "scenario_time", "start_time"]) {
+    const value = inferred[key];
+    if (!form.elements[key].value && (typeof value === "string" || typeof value === "number")) form.elements[key].value = String(value);
+  }
+}
+
+function bindCaptureEvents() {
+  $("#open-capture").addEventListener("click", () => setView("capture"));
+  $("#tab-capture").addEventListener("click", () => setView("capture"));
+  $("#tab-annotate").addEventListener("click", () => setView("annotate"));
+  $("#open-middleware").addEventListener("click", () => {
+    const form = $("#middleware-form");
+    form.reset();
+    for (const key of ["ws_url", "api_base", "timeout"]) if (state.middleware?.[key] !== undefined) form.elements[key].value = state.middleware[key];
+    showDialog("#middleware-dialog");
+  });
+  $("#middleware-form").addEventListener("submit", event => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    busy($("[type=submit]", form), async () => {
+      const body = Object.fromEntries(new FormData(form));
+      body.timeout = Number(body.timeout);
+      const data = await api("/api/middleware/config", { method: "POST", body });
+      state.middleware = data.middleware;
+      renderCaptureControls();
+      $("#middleware-dialog").close();
+      toast("中间件连接已保存，可以采集态势。");
+    }, $(".form-error", form));
+  });
+  $("#capture-now").addEventListener("click", event => busy(event.currentTarget, async () => {
+    state.capturing = true;
+    updateCaptureActionButtons();
+    const version = state.snapshotVersion;
+    const initialOnly = $("#initial-only").checked;
+    const generalizationGroup = $("#generalization-group").value.trim();
+    const captureBody = { initial_only: initialOnly };
+    if (generalizationGroup) captureBody.generalization_group = generalizationGroup;
+    const status = $("#capture-status");
+    status.classList.remove("hidden", "failed");
+    status.textContent = initialOnly ? "正在校验想定已加载、暂停且尚未开始推演，再保存初始态势…" : "正在读取当前态势与想定时间，请稍候…";
+    try {
+      const data = await api("/api/middleware/capture", { method: "POST", body: captureBody });
+      await refreshBootstrap();
+      if (version === state.snapshotVersion) acceptSnapshot(data.snapshot);
+      status.textContent = `态势快照已保存：${data.snapshot.scenario_name || "未命名想定"} · 想定时间 ${timeText(data.snapshot.scenario_time)}。可选择阶段提示词创建标注样本。`;
+      toast("当前态势已保存为快照。");
+    } catch (error) {
+      status.classList.add("failed");
+      status.textContent = error.message;
+      throw error;
+    } finally { state.capturing = false; }
+  }).finally(updateCaptureActionButtons));
+  $("#initial-only").addEventListener("change", event => {
+    const button = $("#capture-now");
+    button.replaceChildren(icon("plus"), document.createTextNode(event.target.checked ? "采集未推演初始态势" : "采集当前阶段态势"));
+  });
+  $("#initial-provider").addEventListener("change", updateCaptureActionButtons);
+  $("#snapshot-case-form").elements.instruction.addEventListener("input", updateCaptureActionButtons);
+  $("#initial-analyze").addEventListener("click", event => {
+    const form = $("#snapshot-case-form");
+    if (!form.reportValidity() || state.initialAnalyzing || state.capturing) return;
+    const caseBody = snapshotCaseBody(form, "");
+    const providerId = $("#initial-provider").value;
+    const count = Number($("#initial-count").value);
+    const generalizationGroup = $("#generalization-group").value.trim();
+    const captureBody = { initial_only: true };
+    if (generalizationGroup) captureBody.generalization_group = generalizationGroup;
+    busy(event.currentTarget, async () => {
+      state.initialAnalyzing = true;
+      updateCaptureActionButtons();
+      const status = $("#capture-status");
+      status.classList.remove("hidden", "failed");
+      status.textContent = "第 1 / 3 步：校验并采集未开始推演的初始态势…";
+      let caseId = null;
+      try {
+        const captured = await api("/api/middleware/capture", { method: "POST", body: captureBody });
+        acceptSnapshot(captured.snapshot);
+        status.textContent = "第 2 / 3 步：初始态势已校验，正在保存所选阶段与本次提示词…";
+        const detail = await api("/api/cases", { method: "POST", body: { ...caseBody, snapshot_id: captured.snapshot.id } });
+        caseId = detail.case.id;
+        status.textContent = "第 3 / 3 步：标注样本已保存，正在提交模型分析任务…";
+        const job = await api(`/api/cases/${encodeURIComponent(caseId)}/generate`, { method: "POST", body: { provider_id: providerId, count } });
+        state.jobs.set(job.job_id, { id: job.job_id, case_id: caseId, status: "queued", completed: 0, total: count });
+        pollJob(job.job_id);
+        await refreshBootstrap();
+        await selectCase(caseId);
+        status.textContent = "初始态势已采集，模型分析已开始；回答将保存到新建标注样本。";
+        toast("初始态势校验通过，模型分析已开始。");
+      } catch (error) {
+        status.classList.add("failed");
+        status.textContent = `${error.message}${caseId ? "\n态势与标注样本已保存，可在偏好标注页继续采集回答。" : ""}`;
+        if (caseId) {
+          try { await refreshBootstrap(); await selectCase(caseId); } catch (_) { /* Keep the original operation error. */ }
+        }
+        throw error;
+      } finally { state.initialAnalyzing = false; }
+    }).finally(updateCaptureActionButtons);
+  });
+  $("#snapshot-select").addEventListener("change", event => selectSnapshot(event.target.value));
+  $("#refresh-snapshots").addEventListener("click", event => busy(event.currentTarget, async () => { await refreshBootstrap(); toast("快照列表已刷新。"); }));
+  $("#phase-template").addEventListener("change", applyPhaseTemplate);
+  $("#apply-template").addEventListener("click", applyPhaseTemplate);
+  $("#snapshot-case-form").addEventListener("submit", event => {
+    event.preventDefault();
+    if (state.creatingSnapshotCase || !state.snapshot || state.snapshotRequestedId !== state.snapshot.id) return;
+    const form = event.currentTarget;
+    busy($("[type=submit]", form), async () => {
+      state.creatingSnapshotCase = true;
+      try {
+        const body = snapshotCaseBody(form, state.snapshot.id);
+        const detail = await api("/api/cases", { method: "POST", body });
+        await refreshBootstrap();
+        await selectCase(detail.case.id);
+        toast("已用当前态势和阶段提示词创建标注样本。现在可以采集模型回答。");
+      } finally { state.creatingSnapshotCase = false; }
+    }, $(".form-error", form)).finally(updateSnapshotCreateButton);
+  });
+  $("#open-snapshot-import").addEventListener("click", () => {
+    $("#snapshot-import-form").reset();
+    $("#snapshot-import-form").elements.generalization_group.value = $("#generalization-group").value;
+    showDialog("#snapshot-import-dialog");
+  });
+  $("#snapshot-import-form").elements.situation.addEventListener("blur", autoFillSnapshotFields);
+  $("#snapshot-file").addEventListener("change", async event => {
+    const file = event.target.files[0];
+    if (!file) return;
+    const form = $("#snapshot-import-form");
+    const error = $(".form-error", form);
+    error.textContent = "";
+    if (file.size > 5 * 1024 * 1024) { error.textContent = "态势文件超过 5 MB，请缩小单次快照内容。"; event.target.value = ""; return; }
+    try { form.elements.situation.value = await file.text(); autoFillSnapshotFields(); }
+    catch (_) { error.textContent = "无法读取文件，请直接粘贴态势 JSON。"; }
+  });
+  $("#snapshot-import-form").addEventListener("submit", event => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    busy($("[type=submit]", form), async () => {
+      let situation;
+      try { situation = JSON.parse(form.elements.situation.value); }
+      catch (_) { throw new Error("态势内容不是有效 JSON，请检查括号、逗号和引号。"); }
+      if (!situation || typeof situation !== "object" || Array.isArray(situation)) throw new Error("态势 JSON 的顶层必须是对象。");
+      const body = { situation, source: "manual" };
+      for (const key of ["scenario_name", "scenario_id", "scenario_time", "start_time", "generalization_group"]) if (form.elements[key].value.trim()) body[key] = form.elements[key].value.trim();
+      if (!body.scenario_time) throw new Error("请填写该态势对应的想定时间。");
+      const data = await api("/api/snapshots", { method: "POST", body });
+      await refreshBootstrap();
+      acceptSnapshot(data.snapshot);
+      setView("capture");
+      $("#snapshot-import-dialog").close();
+      toast("态势快照已保存，请选择对应阶段提示词。");
+    }, $(".form-error", form));
+  });
+  $("#open-templates").addEventListener("click", () => {
+    resetTemplateForm(state.templates.find(item => item.id === $("#phase-template").value) || state.templates[0] || null);
+    showDialog("#templates-dialog");
+  });
+  $("#new-template").addEventListener("click", () => resetTemplateForm());
+  $("#template-list").addEventListener("click", event => {
+    const button = event.target.closest("[data-template-id]");
+    if (button) resetTemplateForm(state.templates.find(item => item.id === button.dataset.templateId));
+  });
+  $("#template-form").addEventListener("submit", event => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    busy($("[type=submit]", form), async () => {
+      const body = Object.fromEntries(new FormData(form));
+      if (!body.id) delete body.id;
+      const data = await api("/api/templates", { method: "POST", body });
+      state.templates = data.templates;
+      resetTemplateForm(data.template);
+      renderCaptureControls();
+      toast("阶段模板已保存。采集页的本次输入已保留，可选择模板后重新载入。");
+    }, $(".form-error", form));
+  });
+}
+
+function bindEvents() {
+  bindCaptureEvents();
+  $("#new-case").addEventListener("click", () => openNewCase());
+  $("#empty-new").addEventListener("click", () => openNewCase());
+  $("#copy-case").addEventListener("click", () => openNewCase(true));
+  $$('[data-close]').forEach(button => button.addEventListener("click", () => button.closest("dialog").close()));
+  $$("dialog").forEach(dialog => dialog.addEventListener("click", event => {
+    if (event.target === dialog) {
+      const rect = dialog.getBoundingClientRect();
+      if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) dialog.close();
+    }
+  }));
+  $("#case-search").addEventListener("input", event => { state.query = event.target.value.trim(); renderCaseList(); });
+  $$("[data-filter]").forEach(button => button.addEventListener("click", () => {
+    state.filter = button.dataset.filter;
+    $$("[data-filter]").forEach(item => { item.classList.toggle("active", item === button); item.setAttribute("aria-pressed", item === button ? "true" : "false"); });
+    renderCaseList();
+  }));
+  $("#case-list").addEventListener("click", event => {
+    const button = event.target.closest("[data-case-id]");
+    if (button) busy(button, () => selectCase(button.dataset.caseId));
+  });
+  $("#case-form").addEventListener("submit", event => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    busy($("[type=submit]", form), async () => {
+      const values = Object.fromEntries(new FormData(form));
+      values.tags = values.tags.split(/[,，]/).map(tag => tag.trim()).filter(Boolean);
+      const detail = await api("/api/cases", { method: "POST", body: values });
+      await refreshBootstrap();
+      await selectCase(detail.case.id);
+      $("#case-dialog").close();
+      toast("初始状态已保存，可以开始采集回答。");
+    }, $(".form-error", form));
+  });
+  $("#add-manual").addEventListener("click", () => {
+    const form = $("#manual-form");
+    form.reset();
+    form.dataset.caseId = state.activeId;
+    showDialog("#manual-dialog");
+  });
+  $("#manual-form").addEventListener("submit", event => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    busy($("[type=submit]", form), async () => {
+      const id = form.dataset.caseId;
+      const values = Object.fromEntries(new FormData(form));
+      await api(`/api/cases/${encodeURIComponent(id)}/candidates`, { method: "POST", body: { ...values, source: "manual" } });
+      await refreshCase(id);
+      $("#manual-dialog").close();
+      toast("候选回答已保存。");
+    }, $(".form-error", form));
+  });
+  $("#candidates").addEventListener("input", event => {
+    if (event.target.matches("textarea")) state.notes.set(event.target.closest("[data-candidate-id]").dataset.candidateId, event.target.value);
+  });
+  $("#candidates").addEventListener("click", event => {
+    const button = event.target.closest("[data-label], .save-note");
+    if (!button) return;
+    const card = button.closest("[data-candidate-id]");
+    const candidateId = card.dataset.candidateId;
+    if (state.pendingCandidates.has(candidateId)) return;
+    const caseId = state.activeId;
+    busy(button, async () => {
+      setCandidateBusy(candidateId, true);
+      try {
+      const note = $("textarea", card).value;
+      const body = { note };
+      if (button.dataset.label) body.label = button.dataset.label;
+      const affectsPairs = button.dataset.label && state.detail.pairs.some(pair => pair.chosen_id === candidateId || pair.rejected_id === candidateId);
+      await api(`/api/candidates/${encodeURIComponent(candidateId)}`, { method: "PATCH", body });
+      state.notes.delete(candidateId);
+      await refreshCase(caseId);
+      toast(button.dataset.label ? `已标记为「${labels[button.dataset.label]}」。${affectsPairs ? "相关偏好对已按最新标记更新。" : ""}` : "标注原因已保存。");
+      } finally { setCandidateBusy(candidateId, false); }
+    });
+  });
+  $("#chosen-select").addEventListener("change", updatePairButton);
+  $("#rejected-select").addEventListener("change", updatePairButton);
+  $("#save-pair").addEventListener("click", event => {
+    const caseId = state.activeId;
+    if (state.pendingPairCases.has(caseId)) return;
+    busy(event.currentTarget, async () => {
+      state.pendingPairCases.add(caseId);
+      try {
+      await api(`/api/cases/${encodeURIComponent(caseId)}/pairs`, { method: "POST", body: { chosen_id: $("#chosen-select").value, rejected_id: $("#rejected-select").value, note: $("#pair-note").value } });
+      if (state.activeId === caseId) $("#pair-note").value = "";
+      await refreshCase(caseId);
+      toast("偏好对已确认，已加入可导出数据。");
+      } finally { state.pendingPairCases.delete(caseId); }
+    }).finally(updatePairButton);
+  });
+  $("#saved-pairs").addEventListener("click", event => {
+    const button = event.target.closest("[data-pair-id]");
+    if (!button) return;
+    const caseId = state.activeId;
+    busy(button, async () => {
+      await api(`/api/pairs/${encodeURIComponent(button.dataset.pairId)}`, { method: "DELETE" });
+      await refreshCase(caseId);
+      toast("已撤销配对，原始回答和标记仍然保留。");
+    });
+  });
+  $("#generate").addEventListener("click", event => {
+    const caseId = state.activeId;
+    const count = Number($("#generate-count").value);
+    busy(event.currentTarget, async () => {
+      const data = await api(`/api/cases/${encodeURIComponent(caseId)}/generate`, { method: "POST", body: { provider_id: $("#generate-provider").value, count } });
+      state.jobs.set(data.job_id, { id: data.job_id, case_id: caseId, status: "queued", completed: 0, total: count });
+      renderGenerationStatus();
+      pollJob(data.job_id);
+    }).finally(renderGenerationStatus);
+  });
+  $("#open-settings").addEventListener("click", () => {
+    resetProviderForm(state.providers[0] || null);
+    showDialog("#settings-dialog");
+  });
+  $("#new-provider").addEventListener("click", () => resetProviderForm());
+  $("#provider-list").addEventListener("click", event => {
+    const select = event.target.closest("[data-provider-id]");
+    if (select) resetProviderForm(state.providers.find(provider => provider.id === select.dataset.providerId));
+    const remove = event.target.closest("[data-remove-provider-id]");
+    if (remove) busy(remove, async () => {
+      await api(`/api/providers/${encodeURIComponent(remove.dataset.removeProviderId)}`, { method: "DELETE" });
+      await refreshBootstrap();
+      resetProviderForm();
+      toast("接口配置已删除，已采集的回答仍然保留。");
+    });
+  });
+  $("#provider-form").addEventListener("submit", event => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    busy($("[type=submit]", form), async () => {
+      const values = Object.fromEntries(new FormData(form));
+      if (!values.id) delete values.id;
+      if (!values.api_key) delete values.api_key;
+      for (const key of ["temperature", "max_tokens", "timeout"]) values[key] = Number(values[key]);
+      const data = await api("/api/providers", { method: "POST", body: values });
+      form.elements.api_key.value = "";
+      state.providers = data.providers || [];
+      const provider = state.providers.find(item => item.id === data.provider.id);
+      resetProviderForm(provider);
+      renderProviderSelect();
+      toast("模型接口已保存，可以回到样本开始采集。");
+    }, $(".form-error", form));
+  });
+  $("#open-import").addEventListener("click", () => showDialog("#import-dialog"));
+  $("#import-file").addEventListener("change", async event => {
+    const file = event.target.files[0];
+    if (!file) return;
+    const error = $(".form-error", $("#import-form"));
+    error.textContent = "";
+    if (file.size > 5 * 1024 * 1024) { error.textContent = "文件超过 5 MB，请分批导入。"; event.target.value = ""; return; }
+    try { $("#import-form").elements.content.value = await file.text(); }
+    catch (_) { error.textContent = "无法读取该文件，请尝试直接粘贴内容。"; }
+  });
+  $("#import-form").addEventListener("submit", event => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    busy($("[type=submit]", form), async () => {
+      const items = parseImport(form.elements.content.value);
+      const result = await api("/api/import", { method: "POST", body: { items } });
+      await refreshBootstrap();
+      if (result.case_ids?.length) await selectCase(result.case_ids[0]);
+      form.reset();
+      $("#import-dialog").close();
+      toast(`已导入 ${result.imported} 个样本。`);
+    }, $(".form-error", form));
+  });
+  $("#download-template").addEventListener("click", () => saveBlob(new Blob([JSON.stringify([demoSample], null, 2)], { type: "application/json;charset=utf-8" }), "dpo_import_example.json"));
+  $("#load-demo").addEventListener("click", event => busy(event.currentTarget, async () => {
+    const result = await api("/api/import", { method: "POST", body: { items: [demoSample] } });
+    await refreshBootstrap();
+    await selectCase(result.case_ids[0]);
+    toast("示例已添加。你可以检查标注，并在下方确认第一组偏好对。");
+  }));
+  $("#open-export").addEventListener("click", () => {
+    showDialog("#export-dialog");
+    $$("[data-export]").forEach(button => { button.disabled = true; });
+    updateExportPreview();
+  });
+  $("#export-ratio").addEventListener("change", () => {
+    $("#export-error").textContent = "";
+    updateExportPreview();
+  });
+  $("#export-format").addEventListener("change", updateExportButtons);
+  $$("[data-export]").forEach(button => button.addEventListener("click", () => busy(button, () => downloadExport(button.dataset.export), $("#export-error")).finally(updateExportButtons)));
+}
+
+async function start() {
+  bindEvents();
+  try {
+    await refreshBootstrap();
+    let previous;
+    try { previous = localStorage.getItem("dpo-active-case"); } catch (_) { /* Optional preference. */ }
+    const id = state.cases.find(item => item.id === previous)?.id || state.cases[0]?.id;
+    if (id) await selectCase(id);
+    else renderDetail();
+    if (state.snapshots.length) {
+      $("#snapshot-select").value = state.snapshots[0].id;
+      await selectSnapshot(state.snapshots[0].id);
+    }
+    setView("capture");
+  } catch (error) {
+    const banner = $("#connection-error");
+    banner.textContent = error.message;
+    banner.classList.remove("hidden");
+    $("#case-list").replaceChildren(node("p", "sidebar-empty", "服务暂时不可用，请确认服务已启动后刷新页面。"));
+    $$("#new-case, #empty-new, #load-demo, #open-import, #open-settings, #open-export, #capture-now, #open-snapshot-import, #open-middleware, #open-templates").forEach(button => { button.disabled = true; });
+  }
+}
+
+start();

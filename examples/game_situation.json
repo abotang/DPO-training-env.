@@ -1,0 +1,11 @@
+{
+  "ScenarioName": "游戏商店示例",
+  "ScenarioID": "demo-shop-001",
+  "CurrentTime": "2026-12-04 09:05:00",
+  "StartTime": "2026-12-04 09:00:00",
+  "side": [],
+  "inventory": {
+    "potions": 0,
+    "bread": 3
+  }
+}

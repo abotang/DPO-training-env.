@@ -1,0 +1,254 @@
+"""Loopback-only HTTP server for the DPO workbench."""
+from __future__ import annotations
+
+import argparse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import re
+import secrets
+import threading
+from urllib.parse import parse_qs, urlsplit
+import webbrowser
+
+from .providers import GenerationManager
+from .store import NotFound, ValidationError
+from .scenario_store import ScenarioStore as Store
+from .middleware import capture_situation, capture_initial_situation
+
+WEB_DIR = Path(__file__).parent / "web"
+MAX_BODY = 8 * 1024 * 1024
+
+
+class WorkbenchServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, address, store):
+        self.store = store
+        self.manager = GenerationManager(store)
+        self.csrf_token = secrets.token_urlsafe(32)
+        super().__init__(address, Handler)
+
+    def server_close(self):
+        self.manager.close()
+        super().server_close()
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "DPOWorkbench/1.0"
+    sys_version = ""
+
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(20)
+
+    def log_message(self, *_args):
+        # Prompt text, keys and URL parameters do not belong in a server log.
+        pass
+
+    def _send(self, data, status=200, mime="application/json; charset=utf-8", filename=None):
+        if isinstance(data, (dict, list)):
+            data = json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        elif isinstance(data, str):
+            data = data.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+        if filename:
+            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _guard(self, mutation=False):
+        port = self.server.server_address[1]
+        permitted = {f"127.0.0.1:{port}", f"localhost:{port}"}
+        if self.headers.get("Host", "").lower() not in permitted:
+            self._send({"error": "仅允许本机访问"}, 403)
+            return False
+        origin = self.headers.get("Origin")
+        if origin and origin.lower() not in {f"http://{host}" for host in permitted}:
+            self._send({"error": "拒绝跨站访问"}, 403)
+            return False
+        if self.headers.get("Sec-Fetch-Site") == "cross-site":
+            self._send({"error": "拒绝跨站访问"}, 403)
+            return False
+        if mutation and not secrets.compare_digest(self.headers.get("X-DPO-Token", ""), self.server.csrf_token):
+            self._send({"error": "页面会话已失效，请刷新后重试"}, 403)
+            return False
+        return True
+
+    def _body(self):
+        if self.headers.get_content_type() != "application/json":
+            raise ValidationError("请求必须使用 application/json")
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            raise ValidationError("无效请求长度") from None
+        if not 0 < length <= MAX_BODY:
+            raise ValidationError("请求不能为空，且不能超过 8 MB")
+        try:
+            body = json.loads(self.rfile.read(length).decode("utf-8"), parse_constant=lambda value: (_ for _ in ()).throw(ValueError("invalid constant")))
+        except (UnicodeDecodeError, ValueError):
+            raise ValidationError("JSON 格式无效") from None
+        if not isinstance(body, dict):
+            raise ValidationError("请求内容必须是 JSON 对象")
+        return body
+
+    def _route(self, method):
+        if not self._guard(method != "GET"):
+            return
+        path = urlsplit(self.path).path.rstrip("/") or "/"
+        query = parse_qs(urlsplit(self.path).query)
+        store = self.server.store
+        if method == "GET":
+            assets = {"/": ("index.html", "text/html; charset=utf-8"), "/index.html": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", "text/javascript; charset=utf-8"), "/style.css": ("style.css", "text/css; charset=utf-8")}
+            if path in assets:
+                name, mime = assets[path]
+                return self._send((WEB_DIR / name).read_bytes(), mime=mime)
+            if path == "/api/bootstrap":
+                return self._send({"csrf_token": self.server.csrf_token, "stats": store.stats(), "providers": store.list_providers(), "cases": store.list_cases(), "snapshots": store.list_snapshots(), "templates": store.list_templates(), "middleware": store.get_middleware_config()})
+            if path == "/api/snapshots":
+                return self._send({"snapshots": store.list_snapshots()})
+            if path == "/api/templates":
+                return self._send({"templates": store.list_templates()})
+            if path == "/api/middleware/config":
+                return self._send({"middleware": store.get_middleware_config()})
+            if path == "/api/cases":
+                return self._send({"cases": store.list_cases(query.get("search", [""])[0], query.get("status", ["all"])[0])})
+            if path == "/api/export/preview":
+                return self._send(store.export_preview(query.get("eval_ratio", [.1])[0]))
+            if path == "/api/export":
+                format = query.get("format", ["trl"])[0]
+                split = query.get("split", ["all"])[0]
+                records = store.export(format, split, query.get("eval_ratio", [.1])[0])
+                if not records:
+                    raise ValidationError("当前范围内没有已确认的偏好对，请先标注并确认配对")
+                if format == "llamafactory":
+                    return self._send(records, filename=f"dpo_{format}_{split}.json")
+                payload = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in records)
+                return self._send(payload, mime="application/x-ndjson; charset=utf-8", filename=f"dpo_{format}_{split}.jsonl")
+            match = re.fullmatch(r"/api/cases/([A-Za-z0-9_-]+)", path)
+            if match:
+                return self._send(store.get_case(match[1]))
+            match = re.fullmatch(r"/api/snapshots/([A-Za-z0-9_-]+)", path)
+            if match:
+                return self._send(store.get_snapshot(match[1]))
+            match = re.fullmatch(r"/api/jobs/([A-Za-z0-9_-]+)", path)
+            if match:
+                return self._send(self.server.manager.get(match[1]))
+        elif method == "POST":
+            data = self._body()
+            if path == "/api/cases":
+                return self._send(store.create_case(data), 201)
+            if path == "/api/snapshots":
+                data["source"] = "manual"
+                return self._send(store.add_snapshot(data), 201)
+            if path == "/api/templates":
+                result = store.save_template(data)
+                return self._send({**result, "templates": store.list_templates()})
+            if path == "/api/middleware/config":
+                return self._send({"middleware": store.save_middleware_config(data)})
+            if path == "/api/middleware/capture":
+                initial_only = data.get("initial_only", True)
+                if not isinstance(initial_only, bool):
+                    raise ValidationError("initial_only 必须是布尔值")
+                capture = capture_initial_situation if initial_only else capture_situation
+                snapshot = capture(store.get_middleware_config())
+                if "generalization_group" in data:
+                    snapshot["generalization_group"] = data["generalization_group"]
+                return self._send(store.add_snapshot(snapshot), 201)
+            if path == "/api/import":
+                return self._send(store.import_items(data.get("items")), 201)
+            if path == "/api/providers":
+                provider = store.save_provider(data)
+                return self._send({"providers": store.list_providers(), "provider": provider})
+            match = re.fullmatch(r"/api/cases/([A-Za-z0-9_-]+)/(candidates|pairs|generate)", path)
+            if match:
+                case_id, action = match.groups()
+                if action == "candidates":
+                    # Public/manual requests cannot forge cloud provenance.
+                    manual = {k: v for k, v in data.items() if k in ("content", "model", "label", "note")}
+                    manual["source"] = "manual"
+                    return self._send(store.add_candidate(case_id, manual), 201)
+                if action == "pairs":
+                    return self._send(store.add_pair(case_id, data), 201)
+                return self._send(self.server.manager.start(case_id, data.get("provider_id"), data.get("count", 2)), 202)
+        elif method == "PATCH":
+            data = self._body()
+            match = re.fullmatch(r"/api/(cases|candidates)/([A-Za-z0-9_-]+)", path)
+            if match:
+                fn = store.update_case if match[1] == "cases" else store.label_candidate
+                return self._send(fn(match[2], data))
+        elif method == "DELETE":
+            match = re.fullmatch(r"/api/(pairs|providers)/([A-Za-z0-9_-]+)", path)
+            if match:
+                if match[1] == "pairs":
+                    return self._send(store.delete_pair(match[2]))
+                store.delete_provider(match[2])
+                return self._send({"providers": store.list_providers()})
+        self._send({"error": "接口或文件不存在"}, 404)
+
+    def _handle(self, method):
+        try:
+            self._route(method)
+        except (NotFound, KeyError):
+            self._send({"error": "记录不存在，请刷新后重试"}, 404)
+        except (ValidationError, ValueError) as exc:
+            self._send({"error": str(exc)}, 400)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            pass
+        except Exception as exc:
+            print(f"DPO workbench request error: {type(exc).__name__}", flush=True)
+            self._send({"error": "本地服务发生错误，请检查运行窗口及数据目录是否可写"}, 500)
+
+    def do_GET(self):
+        self._handle("GET")
+
+    def do_POST(self):
+        self._handle("POST")
+
+    def do_PATCH(self):
+        self._handle("PATCH")
+
+    def do_DELETE(self):
+        self._handle("DELETE")
+
+
+def create_server(data_dir, port=0):
+    return WorkbenchServer(("127.0.0.1", port), Store(data_dir))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Local DPO preference data workbench")
+    parser.add_argument("--port", type=int, default=8877)
+    parser.add_argument("--data-dir", type=Path, default=Path(__file__).resolve().parent.parent / "runs" / "dpo_workbench")
+    parser.add_argument("--no-browser", action="store_true")
+    args = parser.parse_args(argv)
+    if not 0 <= args.port <= 65535:
+        parser.error("port must be between 0 and 65535")
+    try:
+        server = create_server(args.data_dir, args.port)
+    except OSError as exc:
+        if exc.errno not in (48, 98, 10048) and getattr(exc, "winerror", None) != 10048:
+            raise
+        server = create_server(args.data_dir, 0)
+    url = f"http://127.0.0.1:{server.server_address[1]}/"
+    print(f"DPO Workbench: {url}\nData: {server.store.data_dir}\nPress Ctrl+C to stop.", flush=True)
+    if not args.no_browser:
+        threading.Timer(.5, lambda: webbrowser.open(url)).start()
+    try:
+        server.serve_forever(poll_interval=.3)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
