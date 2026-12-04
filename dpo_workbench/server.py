@@ -234,7 +234,9 @@ def main(argv=None):
     try:
         server = create_server(args.data_dir, args.port)
     except OSError as exc:
-        if exc.errno not in (48, 98, 10048) and getattr(exc, "winerror", None) != 10048:
+        # Windows can reserve a port range and reject bind with WSAEACCES even
+        # when no process is listening. An OS-assigned loopback port still works.
+        if exc.errno not in (13, 48, 98, 10013, 10048) and getattr(exc, "winerror", None) not in (10013, 10048):
             raise
         server = create_server(args.data_dir, 0)
     url = f"http://127.0.0.1:{server.server_address[1]}/"
