@@ -10,6 +10,7 @@ const state = {
   snapshotRequestedId: null, snapshotVersion: 0, creatingSnapshotCase: false,
   capturing: false, initialAnalyzing: false, importingDemo: false,
   analysisCaseId: null, analysisDetail: null, analysisVersion: 0,
+  candidateFlows: new Map(),
 };
 const labels = { good: "好", bad: "差", neutral: "待定", pending: "待标注" };
 const demoSample = {
@@ -204,16 +205,176 @@ function renderDetail() {
   $("#system-container").classList.toggle("hidden", !item.system_prompt);
   const candidates = detail.candidates || [];
   $("#candidate-count").textContent = candidates.length;
-  const cards = $("#candidates");
-  cards.replaceChildren();
-  if (!candidates.length) cards.append(node("div", "candidate-empty", "这个样本还没有回答。选择模型开始采集，或手动录入已有回答。"));
-  candidates.forEach((candidate, index) => cards.append(renderCandidate(candidate, index)));
+  renderCandidateFlow($("#candidates"), detail, isAnalysisCase(detail));
   updatePairSelects();
   renderPairs();
   renderGenerationStatus();
 }
 
+function candidateFlowFor(caseId) {
+  if (!state.candidateFlows.has(caseId)) state.candidateFlows.set(caseId, {
+    activeId: null, mode: "pending", historyOpen: false, queueOpen: false,
+    rawOpen: new Map(), previewOpen: new Map(), awaitNew: null, scrollPending: false,
+    settingsOpen: null, hadCandidates: false,
+  });
+  return state.candidateFlows.get(caseId);
+}
+
+function newestCandidates(detail) {
+  return (detail.candidates || []).map((candidate, index) => ({ candidate, index }))
+    .sort((a, b) => String(b.candidate.created_at || "").localeCompare(String(a.candidate.created_at || "")) || b.index - a.index);
+}
+
+function candidateIsPending(candidate) { return !candidate.label || candidate.label === "pending"; }
+
+function isEditingCandidate(caseId) {
+  const active = document.activeElement;
+  const card = active?.closest?.("[data-candidate-id]");
+  return card?.dataset.caseId === caseId && active.matches?.("textarea, input");
+}
+
+function reconcileCandidateFlow(detail) {
+  const flow = candidateFlowFor(detail.case.id);
+  const ordered = newestCandidates(detail);
+  const pending = ordered.filter(item => candidateIsPending(item.candidate));
+  const reviewed = ordered.filter(item => !candidateIsPending(item.candidate));
+  if (flow.awaitNew) {
+    const fresh = pending.find(item => !flow.awaitNew.baseline.has(item.candidate.id));
+    if (fresh) {
+      flow.awaitNew.foundId = fresh.candidate.id;
+      if (!isEditingCandidate(detail.case.id)) {
+        flow.activeId = fresh.candidate.id;
+        flow.mode = "pending";
+        flow.scrollPending = true;
+        flow.settingsOpen = false;
+        flow.awaitNew = null;
+      }
+    }
+  }
+  const current = ordered.find(item => item.candidate.id === flow.activeId);
+  if (!current || (flow.mode !== "review" && !candidateIsPending(current.candidate))) {
+    flow.activeId = pending[0]?.candidate.id || null;
+    flow.mode = "pending";
+  }
+  if (ordered.length && !flow.hadCandidates) flow.settingsOpen = false;
+  flow.hadCandidates = ordered.length > 0;
+  if (flow.settingsOpen === null) flow.settingsOpen = !ordered.length;
+  return { flow, ordered, pending, reviewed, current: ordered.find(item => item.candidate.id === flow.activeId) };
+}
+
+function expectNewCandidates(caseId, candidates, jobId) {
+  candidateFlowFor(caseId).awaitNew = { baseline: new Set((candidates || []).map(candidate => candidate.id)), jobId, foundId: null };
+}
+
+function advanceAfterReview(caseId, candidateId, label, detail) {
+  const flow = candidateFlowFor(caseId);
+  if (flow.activeId !== candidateId) return;
+  if (label === "pending") { flow.mode = "pending"; return; }
+  flow.activeId = newestCandidates(detail || { candidates: [] })
+    .find(item => item.candidate.id !== candidateId && candidateIsPending(item.candidate))?.candidate.id || null;
+  flow.mode = "pending";
+  flow.scrollPending = Boolean(flow.activeId);
+}
+
+function rerenderCandidateAreas(caseId) {
+  if (state.detail?.case.id === caseId) renderCandidateFlow($("#candidates"), state.detail, isAnalysisCase(state.detail));
+  if (state.analysisDetail?.case.id === caseId) renderAnalysisResults();
+}
+
+function chooseFlowCandidate(caseId, candidateId, review = false) {
+  const flow = candidateFlowFor(caseId);
+  flow.activeId = candidateId;
+  flow.mode = review ? "review" : "pending";
+  if (review) flow.historyOpen = true;
+  flow.scrollPending = true;
+  rerenderCandidateAreas(caseId);
+}
+
+function candidateQueueRow(item, caseId, currentId, reviewed = false) {
+  const candidate = item.candidate;
+  const button = node("button", `candidate-queue-row${candidate.id === currentId ? " active" : ""}`);
+  button.type = "button";
+  button.dataset.queueCandidateId = candidate.id;
+  button.setAttribute("aria-current", candidate.id === currentId ? "true" : "false");
+  button.setAttribute("aria-label", `${reviewed ? "复查" : "查看"} ${candidateName(candidate, item.index)}，${labels[candidate.label] || labels.pending}`);
+  button.append(node("span", "candidate-queue-name", candidateName(candidate, item.index)),
+    node("span", `label-badge badge-${candidate.label || "pending"}`, labels[candidate.label] || labels.pending));
+  const excerpt = (candidate.note || candidate.content || "").replace(/\s+/g, " ").slice(0, 70);
+  button.append(node("span", "candidate-queue-excerpt", excerpt));
+  button.addEventListener("click", () => chooseFlowCandidate(caseId, candidate.id, reviewed));
+  return button;
+}
+
+function renderCandidateFlow(container, detail, analysis = false) {
+  const caseId = detail.case.id;
+  const { flow, ordered, pending, reviewed, current } = reconcileCandidateFlow(detail);
+  container.classList.add("candidate-flow");
+  let shell = container._candidateFlowShell;
+  if (!shell) {
+    shell = {
+      toolbar: node("div", "candidate-flow-toolbar"), queue: node("details", "candidate-pending-group"),
+      queueSummary: node("summary"), queueList: node("div", "candidate-queue-list"), stage: node("div", "candidate-flow-stage"),
+      history: node("details", "candidate-history"), historySummary: node("summary"), historyList: node("div", "candidate-queue-list"),
+    };
+    shell.queue.append(shell.queueSummary, shell.queueList);
+    shell.history.append(shell.historySummary, shell.historyList);
+    shell.queue.addEventListener("toggle", () => { if (shell.caseId) candidateFlowFor(shell.caseId).queueOpen = shell.queue.open; });
+    shell.history.addEventListener("toggle", () => { if (shell.caseId) candidateFlowFor(shell.caseId).historyOpen = shell.history.open; });
+    container.replaceChildren(shell.toolbar, shell.queue, shell.stage, shell.history);
+    container._candidateFlowShell = shell;
+  }
+  shell.caseId = caseId;
+  const info = node("div", "candidate-flow-counts");
+  info.append(node("strong", "", pending.length ? `待标注 ${pending.length} 份` : ordered.length ? "本组已评估完成" : "尚无候选回答"),
+    node("span", "", `已评估 ${reviewed.length} 份${current && flow.mode === "review" ? " · 正在复查" : " · 新回答优先"}`));
+  const navigation = node("div", "candidate-flow-navigation");
+  const at = pending.findIndex(item => item.candidate.id === flow.activeId);
+  for (const [title, index] of [["上一份", at - 1], ["下一份", at + 1]]) {
+    const button = node("button", "button secondary", title);
+    button.type = "button";
+    button.disabled = at < 0 || index < 0 || index >= pending.length;
+    button.addEventListener("click", () => chooseFlowCandidate(caseId, pending[index].candidate.id));
+    navigation.append(button);
+  }
+  if (flow.mode === "review") {
+    const back = node("button", "text-button", pending.length ? "返回待标注" : "收起复查");
+    back.type = "button";
+    back.addEventListener("click", () => chooseFlowCandidate(caseId, pending[0]?.candidate.id || null));
+    navigation.append(back);
+  }
+  shell.toolbar.replaceChildren(info, navigation);
+  shell.queue.classList.toggle("hidden", pending.length < 2);
+  shell.queueSummary.textContent = `待标注队列 · ${pending.length} 份（展开切换）`;
+  shell.queue.open = flow.queueOpen;
+  shell.queueList.replaceChildren(...pending.map(item => candidateQueueRow(item, caseId, flow.activeId)));
+  shell.history.classList.toggle("hidden", !reviewed.length);
+  shell.historySummary.textContent = `已评估 ${reviewed.length} 份 · 展开复查`;
+  shell.history.open = flow.historyOpen;
+  shell.historyList.replaceChildren(...reviewed.map(item => candidateQueueRow(item, caseId, flow.activeId, true)));
+  const oldCard = shell.stage.firstElementChild;
+  if (current) {
+    const signature = JSON.stringify([current.candidate.content, current.candidate.label, current.candidate.note, current.candidate.model, current.candidate.source]);
+    if (oldCard?.dataset.candidateId !== current.candidate.id || oldCard?.dataset.caseId !== caseId || oldCard._candidateSignature !== signature) {
+      const card = renderCandidate(current.candidate, current.index, caseId, analysis);
+      card._candidateSignature = signature;
+      shell.stage.replaceChildren(card);
+    }
+  } else if (oldCard?.dataset.candidateId || shell.emptyCaseId !== caseId || shell.emptyCount !== ordered.length) {
+    shell.stage.replaceChildren(node("p", ordered.length ? "candidate-flow-complete" : "candidate-empty", ordered.length
+      ? "已评估回答已收起，可展开复查或继续生成新回答。"
+      : "还没有候选回答。选择模型生成，或手动录入已有回答。"));
+    shell.emptyCaseId = caseId;
+    shell.emptyCount = ordered.length;
+  }
+  const visible = (container.id === "analysis-results" && state.view === "capture") || (container.id === "candidates" && state.view === "annotate");
+  if (flow.scrollPending && visible && !isEditingCandidate(caseId)) {
+    flow.scrollPending = false;
+    (shell.stage.firstElementChild || shell.toolbar).scrollIntoView?.({ block: "start", behavior: "auto" });
+  }
+}
+
 function renderCandidate(candidate, index, caseId = state.activeId, analysis = isAnalysisCase(state.detail)) {
+  const flow = candidateFlowFor(caseId);
   const card = node("article", `candidate-card label-${candidate.label || "pending"}`);
   card.dataset.candidateId = candidate.id;
   card.dataset.caseId = caseId;
@@ -229,9 +390,13 @@ function renderCandidate(candidate, index, caseId = state.activeId, analysis = i
   if (analysis) {
     const raw = node("details", "analysis-raw-result");
     raw.append(node("summary", "", "模型原始回答"), node("pre", "candidate-content", candidate.content));
+    raw.open = flow.rawOpen.get(candidate.id) || false;
+    raw.addEventListener("toggle", () => { flow.rawOpen.set(candidate.id, raw.open); });
     card.append(raw);
   } else card.append(node("pre", "candidate-content", candidate.content));
-  DPOReview.mountPanel(card, { caseId, candidate, fetchPreview: api, analysis, expanded: analysis });
+  DPOReview.mountPanel(card, { caseId, candidate, fetchPreview: api, analysis,
+    expanded: flow.previewOpen.has(candidate.id) ? flow.previewOpen.get(candidate.id) : analysis,
+    onOpenChange: open => flow.previewOpen.set(candidate.id, open) });
   const footer = node("div", "candidate-footer");
   const actions = node("div", "label-actions");
   actions.setAttribute("aria-label", `评价回答 ${index + 1}`);
@@ -255,7 +420,7 @@ function renderCandidate(candidate, index, caseId = state.activeId, analysis = i
   save.type = "button";
   noteRow.append(input, save);
   footer.append(actions, noteRow);
-  card.append(footer);
+  card.insertBefore(footer, card.children[1] || null);
   if (state.pendingCandidates.has(candidate.id)) $$("button, textarea", card).forEach(control => { control.disabled = true; });
   return card;
 }
@@ -382,6 +547,8 @@ async function pollJob(id) {
       try { await refreshCase(job.case_id); } catch (error) { toast(error.message, "error"); }
     }
     if (finished) {
+      const flow = candidateFlowFor(job.case_id);
+      if (flow.awaitNew?.jobId === id && !flow.awaitNew.foundId) flow.awaitNew = null;
       const successful = job.status === "completed" && !(job.errors || []).length;
       toast(`模型采集结束，已保存 ${job.completed || 0} 份回答。`, successful ? "success" : "error");
       return;
@@ -665,11 +832,8 @@ function renderAnalysisResults() {
   $("#analysis-results-panel").classList.toggle("hidden", !detail);
   if (!detail) return;
   $("#analysis-result-context").textContent = `${detail.case.title} · 想定时间 ${timeText(detail.context?.scenario_time)} · ${(detail.candidates || []).length} 份回答`;
-  const container = $("#analysis-results");
-  container.replaceChildren();
-  const candidates = detail.candidates || [];
-  if (!candidates.length) container.append(node("p", "candidate-empty", "分析样本已保存。模型回答生成后将在这里显示，可标记好坏并进入完整标注页确认偏好对。"));
-  candidates.forEach((candidate, index) => container.append(renderCandidate(candidate, index, detail.case.id, true)));
+  renderCandidateFlow($("#analysis-results"), detail, true);
+  $("#analysis-generation-settings").open = candidateFlowFor(detail.case.id).settingsOpen;
   renderAnalysisStatus();
 }
 
@@ -896,6 +1060,7 @@ function bindCaptureEvents() {
         renderAnalysisResults();
         status.textContent = "第 3 / 3 步：标注样本已保存，正在提交模型分析任务…";
         const job = await api(`/api/cases/${encodeURIComponent(caseId)}/generate`, { method: "POST", body: { provider_id: providerId, count } });
+        expectNewCandidates(caseId, detail.candidates, job.job_id);
         state.jobs.set(job.job_id, { id: job.job_id, case_id: caseId, status: "queued", completed: 0, total: count });
         pollJob(job.job_id);
         await refreshBootstrap();
@@ -951,6 +1116,7 @@ function bindCaptureEvents() {
           renderAnalysisResults();
           if (generate) {
             const job = await api(`/api/cases/${encodeURIComponent(detail.case.id)}/generate`, { method: "POST", body: { provider_id: providerId, count } });
+            expectNewCandidates(detail.case.id, detail.candidates, job.job_id);
             state.jobs.set(job.job_id, { id: job.job_id, case_id: detail.case.id, status: "queued", completed: 0, total: count });
             renderAnalysisStatus();
             pollJob(job.job_id);
@@ -966,6 +1132,15 @@ function bindCaptureEvents() {
   }
   $("#analysis-open-annotation").addEventListener("click", event => {
     if (state.analysisCaseId) busy(event.currentTarget, () => selectCase(state.analysisCaseId));
+  });
+  $("#analysis-continue").addEventListener("click", () => {
+    if (state.analysisCaseId) candidateFlowFor(state.analysisCaseId).settingsOpen = true;
+    const settings = $("#analysis-generation-settings");
+    settings.open = true;
+    settings.scrollIntoView?.({ block: "start", behavior: "auto" });
+  });
+  $("#analysis-generation-settings").addEventListener("toggle", event => {
+    if (state.analysisCaseId) candidateFlowFor(state.analysisCaseId).settingsOpen = event.currentTarget.open;
   });
   $("#analysis-provider").addEventListener("change", event => {
     $("#initial-provider").value = event.target.value;
@@ -1089,6 +1264,13 @@ function bindEvents() {
   container.addEventListener("input", event => {
     if (event.target.matches("textarea")) state.notes.set(event.target.closest("[data-candidate-id]").dataset.candidateId, event.target.value);
   });
+  container.addEventListener("focusout", event => {
+    const card = event.target.closest?.("[data-candidate-id]");
+    const caseId = card?.dataset.caseId;
+    if (caseId && candidateFlowFor(caseId).awaitNew?.foundId) {
+      setTimeout(() => { if (!isEditingCandidate(caseId)) rerenderCandidateAreas(caseId); }, 0);
+    }
+  });
   container.addEventListener("click", event => {
     const button = event.target.closest("[data-label], .save-note");
     if (!button) return;
@@ -1106,6 +1288,7 @@ function bindEvents() {
       const affectsPairs = button.dataset.label && (detail?.pairs || []).some(pair => pair.chosen_id === candidateId || pair.rejected_id === candidateId);
       await api(`/api/candidates/${encodeURIComponent(candidateId)}`, { method: "PATCH", body });
       state.notes.delete(candidateId);
+      if (body.label) advanceAfterReview(caseId, candidateId, body.label, detail);
       await refreshCase(caseId);
       toast(button.dataset.label ? `已标记为「${labels[button.dataset.label]}」。${affectsPairs ? "相关偏好对已按最新标记更新。" : ""}` : "标注原因已保存。");
       } finally { setCandidateBusy(candidateId, false); }
@@ -1139,9 +1322,11 @@ function bindEvents() {
   });
   $("#generate").addEventListener("click", event => {
     const caseId = state.activeId;
+    const baseline = state.detail?.case.id === caseId ? state.detail.candidates : [];
     const count = Number($("#generate-count").value);
     busy(event.currentTarget, async () => {
       const data = await api(`/api/cases/${encodeURIComponent(caseId)}/generate`, { method: "POST", body: { provider_id: $("#generate-provider").value, count } });
+      expectNewCandidates(caseId, baseline, data.job_id);
       state.jobs.set(data.job_id, { id: data.job_id, case_id: caseId, status: "queued", completed: 0, total: count });
       renderGenerationStatus();
       pollJob(data.job_id);

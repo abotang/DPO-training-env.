@@ -440,7 +440,7 @@ const DPOReview = (() => {
     container.append(toolbar, status);
   }
 
-  function mountPanel(card, { caseId, candidate, fetchPreview, analysis = false, expanded = false }) {
+  function mountPanel(card, { caseId, candidate, fetchPreview, analysis = false, expanded = false, onOpenChange }) {
     const details = element("details", "review-panel");
     const summary = element("summary", "review-panel-toggle", analysis ? "态势分析 · 文字与地图" : "可视化检查");
     const count = element("span", "review-panel-count", analysis ? "读取结构化分析" : "展开后读取区域与分配");
@@ -452,6 +452,7 @@ const DPOReview = (() => {
     let loading = null;
     const key = `${caseId}:${candidate.id}`;
     details.addEventListener("toggle", async () => {
+      if (onOpenChange) onOpenChange(details.open);
       if (!details.open || loading) return;
       if (cache.has(key)) {
         renderPreview(content, cache.get(key), candidate.id);
