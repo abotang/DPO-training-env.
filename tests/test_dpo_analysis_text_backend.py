@@ -146,6 +146,26 @@ class TextAnalysisBackendTests(unittest.TestCase):
                                             self.snapshot["situation"])
         self.assertEqual(malformed["shapes"], [])
 
+    def test_inline_recommended_airspace_draws_explicit_circle(self):
+        answer = ("推荐空域中心：纬度16.900000、经度113.100000，"
+                  "参考作用半径：150千米。\n"
+                  "选取依据：该空域位于已知威胁方向。")
+        preview = build_analysis_text_map(answer, self.snapshot["situation"])
+        self.assertEqual(preview["shapes"], [{
+            "id": "core_airspace", "name": "候选核心空域", "kind": "circle",
+            "center": {"lat": 16.9, "lon": 113.1}, "radius_km": 150.0,
+            "style": "proposed", "category": "core_airspace"}])
+        self.assertFalse(any("未绘制候选区域" in warning for warning in preview["warnings"]))
+
+    def test_inline_airspace_requires_explicit_radius_and_valid_bounds(self):
+        missing_radius = build_analysis_text_map(
+            "推荐空域中心：纬度16.9、经度113.1。", self.snapshot["situation"])
+        self.assertEqual(missing_radius["shapes"], [])
+        invalid = build_analysis_text_map(
+            "推荐空域中心：纬度96、经度113.1，参考作用半径：150千米。",
+            self.snapshot["situation"])
+        self.assertEqual(invalid["shapes"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

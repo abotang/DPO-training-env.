@@ -211,6 +211,16 @@ _TEXT_POSITION = re.compile(
     r"(东经|西经)\s*(\d{1,3}(?:\.\d+)?)\s*(?:度|°)$"
 )
 _TEXT_RADIUS = re.compile(r"^(\d+(?:\.\d+)?)\s*千米$")
+_TEXT_INLINE_CORE_CENTER = re.compile(
+    r"(?:推荐|建议|拟定|候选)?\s*"
+    r"(?:核心制空区|制空区|空域)?\s*中心\s*[:：]\s*"
+    r"(?:纬度|纬)\s*([+-]?\d+(?:\.\d+)?)\s*[、,，]\s*"
+    r"(?:经度|经)\s*([+-]?\d+(?:\.\d+)?)"
+)
+_TEXT_INLINE_CORE_RADIUS = re.compile(
+    r"(?:参考\s*)?(?:作用\s*)?半径\s*[:：]\s*"
+    r"([+-]?\d+(?:\.\d+)?)\s*(?:千米|公里|km|KM)"
+)
 
 
 def _text_sections(content):
@@ -248,6 +258,30 @@ def _text_radius(value):
     return _number(match.group(1), 0.001, 10000) if match else None
 
 
+def _text_inline_core_airspace(content):
+    """Parse one explicit inline core-airspace recommendation.
+
+    This is deliberately label-bound: prose numbers are never treated as map
+    coordinates unless the same line labels both latitude/longitude and the
+    radius of the recommended airspace.
+    """
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        center_match = _TEXT_INLINE_CORE_CENTER.search(line)
+        if not center_match:
+            continue
+        radius_match = _TEXT_INLINE_CORE_RADIUS.search(line)
+        if not radius_match:
+            continue
+        lat = _number(center_match.group(1), -90, 90)
+        lon = _number(center_match.group(2), -180, 180)
+        radius = _number(radius_match.group(1), 0.001, 10000)
+        if lat is None or lon is None or radius is None:
+            continue
+        return {"center": {"lat": lat, "lon": lon}, "radius_km": radius}
+    return None
+
+
 def build_analysis_text_map(candidate_content: str, situation: dict) -> dict:
     """Preview only explicitly labeled Chinese coordinates in a text analysis."""
     markers, _units, _contacts = _context(situation)
@@ -280,6 +314,11 @@ def build_analysis_text_map(candidate_content: str, situation: dict) -> dict:
     core = sections["core"]
     center = _text_position(_text_field(core, "中心"))
     radius = _text_radius(_text_field(core, "半径"))
+    if not (center and radius is not None):
+        inline_core = _text_inline_core_airspace(candidate_content)
+        if inline_core:
+            center = inline_core["center"]
+            radius = inline_core["radius_km"]
     if center and radius is not None:
         result["shapes"].append({"id": "core_airspace", "name": "候选核心空域",
             "kind": "circle", "center": center, "radius_km": radius,
