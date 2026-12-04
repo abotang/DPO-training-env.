@@ -161,6 +161,10 @@ class TextAnalysisBackendTests(unittest.TestCase):
         missing_radius = build_analysis_text_map(
             "推荐空域中心：纬度16.9、经度113.1。", self.snapshot["situation"])
         self.assertEqual(missing_radius["shapes"], [])
+        bare_center = build_analysis_text_map(
+            "中心：纬度16.9、经度113.1，参考作用半径：150千米。",
+            self.snapshot["situation"])
+        self.assertEqual(bare_center["shapes"], [])
         invalid = build_analysis_text_map(
             "推荐空域中心：纬度96、经度113.1，参考作用半径：150千米。",
             self.snapshot["situation"])

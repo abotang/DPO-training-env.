@@ -213,7 +213,7 @@ _TEXT_POSITION = re.compile(
 _TEXT_RADIUS = re.compile(r"^(\d+(?:\.\d+)?)\s*千米$")
 _TEXT_INLINE_CORE_CENTER = re.compile(
     r"(?:推荐|建议|拟定|候选)?\s*"
-    r"(?:核心制空区|制空区|空域)?\s*中心\s*[:：]\s*"
+    r"(?:核心制空区|制空区|空域)\s*中心\s*[:：]\s*"
     r"(?:纬度|纬)\s*([+-]?\d+(?:\.\d+)?)\s*[、,，]\s*"
     r"(?:经度|经)\s*([+-]?\d+(?:\.\d+)?)"
 )
