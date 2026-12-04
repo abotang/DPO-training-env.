@@ -18,6 +18,7 @@ from .middleware import capture_situation, capture_initial_situation
 from .review_map import build_review_map
 from .demo_trace import scan_demo_trace
 from .demo_bridge import build_demo_joint_input
+from .analysis_agent import AnalysisError, validate_analysis_json
 
 WEB_DIR = Path(__file__).parent / "web"
 DEFAULT_DEMO_TRACE = Path.home() / "Desktop" / "wyp模型演示" / "runs" / "agent_monitor" / "events.jsonl"
@@ -170,7 +171,16 @@ class Handler(BaseHTTPRequestHandler):
                                 situation = prompt
                     except ValueError:
                         pass
-                return self._send(build_review_map(candidate["content"], situation))
+                preview = build_review_map(candidate["content"], situation)
+                if (detail.get("context") or {}).get("template_id") == "situation_analysis_initial":
+                    try:
+                        validate_analysis_json(candidate["content"], detail["case"]["prompt"])
+                    except AnalysisError as exc:
+                        preview["schema_valid"] = False
+                        preview["warnings"].insert(0, str(exc))
+                    else:
+                        preview["schema_valid"] = True
+                return self._send(preview)
             match = re.fullmatch(r"/api/snapshots/([A-Za-z0-9_-]+)", path)
             if match:
                 return self._send(store.get_snapshot(match[1]))
@@ -198,6 +208,9 @@ class Handler(BaseHTTPRequestHandler):
                 if "generalization_group" in data:
                     snapshot["generalization_group"] = data["generalization_group"]
                 return self._send(store.add_snapshot(snapshot), 201)
+            match = re.fullmatch(r"/api/snapshots/([A-Za-z0-9_-]+)/analysis-case", path)
+            if match:
+                return self._send(store.create_analysis_case(match[1], data), 201)
             match = re.fullmatch(r"/api/snapshots/([A-Za-z0-9_-]+)/demo-joint-case", path)
             if match:
                 snapshot = store.get_snapshot(match[1])["snapshot"]

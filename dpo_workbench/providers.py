@@ -22,6 +22,8 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
+from .analysis_agent import AnalysisError, validate_analysis_json
+
 
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 MAX_ACTIVE_JOBS = 2
@@ -30,6 +32,19 @@ MAX_FINISHED_JOBS = 100
 
 class ProviderError(ValueError):
     """A provider failure whose message is safe to show to the user."""
+
+
+def default_enable_thinking(base_url: str, model: str) -> bool | None:
+    """Use the existing Aliyun Flash configuration without extending other APIs."""
+    try:
+        hostname = (urllib.parse.urlsplit(base_url).hostname or "").lower()
+    except (TypeError, ValueError):
+        return None
+    if ((hostname == "maas.aliyuncs.com" or hostname.endswith(".maas.aliyuncs.com"))
+            and isinstance(model, str)
+            and (model == "deepseek-v4.1-flash" or model.startswith("deepseek-v4.1-flash-"))):
+        return False
+    return None
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -85,6 +100,10 @@ def _configuration(provider: dict[str, Any]) -> dict[str, Any]:
     config["temperature"] = _number(config.get("temperature", 0.7), "温度", 0, 2)
     config["max_tokens"] = _number(config.get("max_tokens", 2048), "最大输出 token 数", 1, 65536, True)
     config["timeout"] = _number(config.get("timeout", 120), "超时秒数", 10, 180)
+    thinking = config.get("enable_thinking", default_enable_thinking(base_url, config["model"]))
+    if thinking is not None and not isinstance(thinking, bool):
+        raise ProviderError("思考模式必须为开启、关闭或接口默认。")
+    config["enable_thinking"] = thinking
     key = config.get("api_key")
     if not key:
         env_name = config.get("api_key_env", "")
@@ -133,6 +152,8 @@ def generate_response(provider: dict[str, Any], prompt: str,
     }
     if json_output:
         body["response_format"] = {"type": "json_object"}
+    if config["enable_thinking"] is not None:
+        body["enable_thinking"] = config["enable_thinking"]
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if config["api_key"]:
         headers["Authorization"] = "Bearer " + config["api_key"]
@@ -165,6 +186,9 @@ def generate_response(provider: dict[str, Any], prompt: str,
     except (UnicodeError, json.JSONDecodeError, KeyError, IndexError, TypeError, AttributeError):
         raise ProviderError("模型返回格式不兼容：需要 choices[0].message.content 文本。") from None
     if not isinstance(content, str) or not content.strip():
+        reasoning = choice["message"].get("reasoning_content")
+        if isinstance(reasoning, str) and reasoning.strip():
+            raise ProviderError("模型仅返回思考内容，未返回最终回答；可关闭思考模式或提高最大输出 tokens 后重试。")
         raise ProviderError("模型返回了空回答或非文本内容，本次结果未保存。")
     if finish_reason == "length":
         raise ProviderError("回答达到输出长度上限，内容可能被截断；请提高最大输出 token 数后重试。")
@@ -189,6 +213,7 @@ def generate_response(provider: dict[str, Any], prompt: str,
         "provider_id": config.get("id", ""), "provider_name": config.get("name", ""),
         "base_url": config["base_url"], "model": config["model"],
         "temperature": config["temperature"], "max_tokens": config["max_tokens"],
+        "enable_thinking": config["enable_thinking"],
         "latency_ms": round((time.monotonic() - started) * 1000), "usage": usage,
         "finish_reason": finish_reason if finish_reason in ("stop", "tool_calls", "function_call") else None,
         "input_sha256": hashlib.sha256((system_prompt + "\0" + prompt).encode("utf-8")).hexdigest(),
@@ -209,10 +234,12 @@ class GenerationManager:
     def start(self, case_id: str, provider_id: str, count: int = 2) -> dict[str, str]:
         if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= 4:
             raise ValueError("每次采集数量必须是 1 至 4 的整数。")
-        case = self.store.get_case(case_id)["case"]
+        detail = self.store.get_case(case_id)
+        case = detail["case"]
         provider = _configuration(self.store.get_provider(provider_id, include_secret=True))
         prompt, system_prompt = case["prompt"], case.get("system_prompt", "")
-        json_output = any(isinstance(tag, str) and tag.startswith("角色:")
+        analysis_output = (detail.get("context") or {}).get("template_id") == "situation_analysis_initial"
+        json_output = analysis_output or any(isinstance(tag, str) and tag.startswith("角色:")
                           for tag in case.get("tags", []))
         with self._lock:
             if self._closed:
@@ -229,7 +256,7 @@ class GenerationManager:
                 "created_at": _now(), "updated_at": _now(),
             }
         thread = threading.Thread(
-            target=self._run, args=(job_id, provider, prompt, system_prompt, json_output),
+            target=self._run, args=(job_id, provider, prompt, system_prompt, json_output, analysis_output),
             name=f"dpo-generate-{job_id[:8]}", daemon=True,
         )
         try:
@@ -247,7 +274,7 @@ class GenerationManager:
             return copy.deepcopy(self._jobs[job_id])
 
     def _run(self, job_id: str, provider: dict[str, Any], prompt: str,
-             system_prompt: str, json_output: bool):
+             system_prompt: str, json_output: bool, analysis_output: bool = False):
         with self._lock:
             job = self._jobs[job_id]
             job["status"] = "running"
@@ -263,13 +290,23 @@ class GenerationManager:
             error = None
             try:
                 result = generate_response(provider, prompt, system_prompt, json_output=json_output)
+                if analysis_output:
+                    try:
+                        validate_analysis_json(result["content"], prompt)
+                    except AnalysisError as exc:
+                        # A structurally poor but readable JSON answer is a
+                        # useful rejected candidate for DPO, so keep it.
+                        result["metadata"]["analysis_schema_valid"] = False
+                        result["metadata"]["analysis_validation_error"] = str(exc)
+                    else:
+                        result["metadata"]["analysis_schema_valid"] = True
                 result["metadata"]["job_id"] = job_id
                 result["metadata"]["sample_index"] = index + 1
                 self.store.add_candidate(case_id, {
                     "content": result["content"], "source": "cloud", "model": result["model"],
                     "metadata": result["metadata"],
                 })
-            except ProviderError as exc:
+            except (ProviderError, AnalysisError) as exc:
                 error = str(exc)
             except Exception:
                 # Store failures or third-party exceptions may embed sensitive data.

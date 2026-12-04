@@ -11,6 +11,7 @@ from dpo_workbench.scenario_store import (
     LEGACY_DEFAULT_SYSTEM, MAX_SNAPSHOT_CHARS, ScenarioStore,
 )
 from dpo_workbench.store import NotFound, Store, ValidationError
+from dpo_workbench.analysis_agent import ANALYSIS_INSTRUCTION, ANALYSIS_SYSTEM
 
 
 class ScenarioStoreTests(unittest.TestCase):
@@ -40,10 +41,11 @@ class ScenarioStoreTests(unittest.TestCase):
 
     def test_default_templates_are_seeded_once_and_persist_edits(self):
         templates = self.store.list_templates()
-        self.assertEqual([row["name"] for row in templates], ["初始阶段", "中间阶段", "后续阶段", "联合指挥 · 初始 JSON"])
-        self.assertTrue(all(row["system_prompt"] == DEFAULT_SYSTEM for row in templates))
+        self.assertEqual([row["name"] for row in templates], ["初始阶段", "中间阶段", "后续阶段", "态势分析 · 初始阶段"])
+        self.assertTrue(all(row["system_prompt"] == DEFAULT_SYSTEM for row in templates[:3]))
         self.assertTrue(all(row["instruction"] == DEFAULT_INSTRUCTION for row in templates[:3]))
-        self.assertIn("JSON", templates[3]["instruction"])
+        self.assertEqual(templates[3]["system_prompt"], ANALYSIS_SYSTEM)
+        self.assertEqual(templates[3]["instruction"], ANALYSIS_INSTRUCTION)
         updated = self.store.save_template({"id": "phase_initial", "name": "开始检查"})["template"]
         reopened = ScenarioStore(self.folder)
         self.assertEqual(len(reopened.list_templates()), 4)

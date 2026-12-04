@@ -9,6 +9,7 @@ import re
 
 from .store import Store, ValidationError, now, normalized, prompt_key, text_field, uid
 from .visibility import sanitize_situation
+from .analysis_agent import ANALYSIS_INSTRUCTION, ANALYSIS_SYSTEM, build_analysis_prompt
 
 
 MAX_SNAPSHOT_CHARS = 1024 * 1024
@@ -171,8 +172,19 @@ class ScenarioStore(Store):
                         DEFAULT_SYSTEM, DEFAULT_INSTRUCTION, now(), identifier, LEGACY_DEFAULT_SYSTEM, LEGACY_DEFAULT_INSTRUCTION,
                     ))
             db.execute("INSERT OR IGNORE INTO phase_templates VALUES (?,?,?,?,?,?)", (
-                "demo_joint_initial", "联合指挥 · 初始 JSON", DEFAULT_SYSTEM,
-                DEMO_JOINT_INITIAL_INSTRUCTION, 1, now()))
+                "situation_analysis_initial", "态势分析 · 初始阶段", ANALYSIS_SYSTEM,
+                ANALYSIS_INSTRUCTION, 1, now()))
+            # Retire the old built-in template without breaking historical
+            # case_context foreign keys. The copied legacy row is hidden from
+            # new template selection but remains available for old case reads.
+            old_joint = db.execute("SELECT * FROM phase_templates WHERE id='demo_joint_initial'").fetchone()
+            if old_joint is not None:
+                if db.execute("SELECT 1 FROM case_context WHERE template_id='demo_joint_initial' LIMIT 1").fetchone():
+                    db.execute("INSERT OR IGNORE INTO phase_templates VALUES (?,?,?,?,?,?)", (
+                        "legacy_demo_joint_initial", old_joint["name"], old_joint["system_prompt"],
+                        old_joint["instruction"], old_joint["version"], old_joint["updated_at"]))
+                    db.execute("UPDATE case_context SET template_id='legacy_demo_joint_initial' WHERE template_id='demo_joint_initial'")
+                db.execute("DELETE FROM phase_templates WHERE id='demo_joint_initial'")
         if visibility_changed:
             # Rebuild pages so deleted red-side JSON is not left in free pages.
             with self.connect() as db:
@@ -323,7 +335,8 @@ class ScenarioStore(Store):
 
     def list_templates(self):
         with self.connect() as db:
-            return [dict(row) for row in db.execute("SELECT * FROM phase_templates ORDER BY rowid")]
+            return [dict(row) for row in db.execute("""SELECT * FROM phase_templates
+                WHERE id NOT IN ('demo_joint_initial','legacy_demo_joint_initial') ORDER BY rowid""")]
 
     def save_template(self, data):
         if not isinstance(data, dict):
@@ -375,6 +388,48 @@ class ScenarioStore(Store):
                 "phase_name": template["name"], "scenario_time": snapshot["scenario_time"],
                 "generalization_group": snapshot["generalization_group"],
             })
+        return self.get_case(case_id)
+
+    def create_analysis_case(self, snapshot_id, data=None):
+        """Freeze a blue-visible analysis prompt as its own DPO review case."""
+        if not isinstance(snapshot_id, str) or not snapshot_id:
+            raise ValidationError("请选择有效态势快照")
+        if data is None:
+            data = {}
+        if not isinstance(data, dict) or set(data) - {"instruction", "title", "tags"}:
+            raise ValidationError("态势分析只接受 instruction、title 和 tags")
+        extra_tags = data.get("tags", [])
+        if not isinstance(extra_tags, list):
+            raise ValidationError("标签必须是数组")
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            snapshot = self._snapshot(self._find(db, "snapshots", snapshot_id))
+            template = dict(self._find(db, "phase_templates", "situation_analysis_initial"))
+            instruction = data.get("instruction", ANALYSIS_INSTRUCTION)
+            prompt = build_analysis_prompt(snapshot, instruction)
+            system = text_field(template["system_prompt"], "态势分析系统提示词", 40000, True)
+            digest = prompt_key(system, prompt)
+            previous = db.execute("""SELECT c.id FROM cases c JOIN case_context x ON x.case_id=c.id
+                WHERE c.prompt_hash=? AND c.system_prompt=? AND c.prompt=?
+                    AND x.snapshot_id=? AND x.template_id='situation_analysis_initial' LIMIT 1""",
+                (digest, system, prompt, snapshot_id)).fetchone()
+            if previous:
+                case_id = previous["id"]
+            else:
+                default_title = f"{snapshot['scenario_name']} · {snapshot['scenario_time']} · 态势分析"[:160]
+                title = data.get("title") or default_title
+                tags = ["角色:situation_analysis", f"游戏时间:{snapshot['scenario_time']}"[:60], *extra_tags]
+                case_id = self._insert_case(db, {"title": title, "prompt": prompt,
+                    "system_prompt": system, "tags": tags})
+                db.execute("INSERT INTO case_context VALUES (?,?,?,?,?,?,?)", (
+                    case_id, snapshot_id, template["id"], template["version"], template["name"],
+                    instruction, _group_hash(snapshot["generalization_group"]),
+                ))
+                self._audit(db, case_id, "situation_analysis_context_frozen", {
+                    "snapshot_id": snapshot_id, "template_id": template["id"],
+                    "template_version": template["version"],
+                    "scenario_time": snapshot["scenario_time"],
+                })
         return self.get_case(case_id)
 
     def create_demo_joint_case(self, snapshot_id, template_id, instruction,

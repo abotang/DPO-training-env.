@@ -186,9 +186,9 @@ const DPOReview = (() => {
         const lonRadius = latRadius / Math.max(.1, Math.cos(center[1] * Math.PI / 180));
         locations.push([center[0] - lonRadius, center[1] - latRadius], [center[0] + lonRadius, center[1] + latRadius]);
         shapeCenters.set(String(shape.id || ""), center);
-      } else if (shape.kind === "polygon" && Array.isArray(shape.points)) {
+      } else if (["polygon", "line"].includes(shape.kind) && Array.isArray(shape.points)) {
         const points = shape.points.map(point);
-        if (points.length >= 3 && points.every(Boolean)) {
+        if (points.length >= (shape.kind === "line" ? 2 : 3) && points.every(Boolean)) {
           locations.push(...points);
           shapeCenters.set(String(shape.id || ""), [
             points.reduce((sum, p) => sum + p[0], 0) / points.length,
@@ -241,9 +241,25 @@ const DPOReview = (() => {
         if (points.length >= 3 && points.every(Boolean)) {
           drawing = svgElement("polygon", { points: points.map(p => `${px(p)},${py(p)}`).join(" ") });
         }
+      } else if (shape.kind === "line" && Array.isArray(shape.points)) {
+        const points = shape.points.map(point);
+        if (points.length >= 2 && points.every(Boolean)) {
+          drawing = svgElement("polyline", { points: points.map(p => `${px(p)},${py(p)}`).join(" "), fill: "none" });
+          const from = points[points.length - 2], to = points[points.length - 1];
+          const dx = px(to) - px(from), dy = py(to) - py(from), length = Math.hypot(dx, dy);
+          if (length > 1) {
+            const ux = dx / length, uy = dy / length, arrow = Math.min(11, length * .35);
+            const endX = px(to), endY = py(to);
+            svg.append(svgElement("polygon", {
+              points: `${endX},${endY} ${endX - ux * arrow - uy * arrow * .45},${endY - uy * arrow + ux * arrow * .45} ${endX - ux * arrow + uy * arrow * .45},${endY - uy * arrow - ux * arrow * .45}`,
+              class: "review-map-axis-arrow"
+            }));
+          }
+        }
       }
       if (!drawing) return;
-      drawing.setAttribute("class", shape.id === "core_airspace" ? "review-map-core" : "review-map-area");
+      const shapeClass = shape.kind === "line" ? "review-map-axis" : shape.category === "defense_focus" ? "review-map-defense" : shape.id === "core_airspace" || shape.category === "core_airspace" ? "review-map-core" : "review-map-area";
+      drawing.setAttribute("class", shapeClass);
       drawing.append(svgElement("title"));
       drawing.lastChild.textContent = String(shape.name || "任务区域");
       svg.append(drawing);
@@ -260,12 +276,12 @@ const DPOReview = (() => {
       const selected = marker.selected === true;
       const circle = svgElement("circle", {
         cx: px(p), cy: py(p), r: selected ? 6 : 3.5,
-        class: `review-map-marker ${marker.side === "contact" ? "contact" : "friendly"}${selected ? " selected" : ""}`
+        class: `review-map-marker ${marker.category === "defense_focus" ? "defense-focus" : marker.side === "contact" ? "contact" : "friendly"}${selected ? " selected" : ""}`
       });
       circle.append(svgElement("title"));
       circle.lastChild.textContent = String(marker.name || marker.id || "单元");
       svg.append(circle);
-      if (selected) {
+      if (selected || marker.category === "defense_focus") {
         const label = svgElement("text", { x: px(p) + 8, y: py(p) - 8, class: "review-map-unit-label" });
         label.textContent = String(marker.name || marker.id || "已选单元").slice(0, 20);
         svg.append(label);
@@ -290,6 +306,41 @@ const DPOReview = (() => {
     return result;
   }
 
+  function analysisSummary(analysis) {
+    const container = section("态势分析", "review-analysis-summary");
+    for (const [key, title] of [["overall_situation", "整体态势判断"], ["own_defense_focus", "己方防御重心"], ["enemy_attack_axis", "敌方可能进攻轴线"], ["core_airspace", "核心制空区"]]) {
+      const item = section(title, "review-analysis-item");
+      const value = analysis[key];
+      if (!value || typeof value !== "object") {
+        item.append(element("p", "review-muted", "未提供足够信息，未确定该项。"));
+        container.append(item);
+        continue;
+      }
+      const assessment = value.assessment || value.basis;
+      if (typeof assessment === "string" && assessment.trim()) item.append(element("p", "review-analysis-assessment", assessment));
+      if (point(value.center)) item.append(element("p", "review-analysis-coordinate", `参考位置：${coordinateLabel(value.center)}${typeof value.radius_km === "number" ? ` · 半径 ${value.radius_km} km` : ""}`));
+      if (key === "enemy_attack_axis") {
+        item.append(element("p", "review-analysis-coordinate", point(value.start) && point(value.end)
+          ? `推测轴线：${coordinateLabel(value.start)} → ${coordinateLabel(value.end)}` : "未给出可绘制轴线；保留文字分析。"));
+      }
+      const evidence = Array.isArray(value.evidence) ? value.evidence : [];
+      if (evidence.length) {
+        const list = element("ul", "review-analysis-evidence");
+        evidence.forEach(entry => {
+          if (!entry || typeof entry !== "object" || typeof entry.fact !== "string") return;
+          const source = { friendly_unit: "己方单元", observed_contact: "已探测目标", scenario_time: "想定时间" }[entry.source] || "输入依据";
+          const row = element("li");
+          row.append(element("strong", "", `${source}${entry.guid ? ` · ${entry.guid}` : ""}`), element("span", "", entry.fact));
+          list.append(row);
+        });
+        if (list.childNodes.length) item.append(element("h5", "", "输入依据"), list);
+      }
+      if (typeof value.uncertainty === "string" && value.uncertainty.trim()) item.append(element("p", "review-analysis-uncertainty", `不确定性：${value.uncertainty}`));
+      container.append(item);
+    }
+    return container;
+  }
+
   function renderPreview(container, preview, candidateId) {
     container.replaceChildren();
     const data = preview && typeof preview === "object" ? preview : {};
@@ -297,17 +348,20 @@ const DPOReview = (() => {
     const shapes = Array.isArray(data.shapes) ? data.shapes : [];
     const assignments = Array.isArray(data.assignments) ? data.assignments : [];
     const warnings = Array.isArray(data.warnings) ? data.warnings : [];
+    const analysis = data.analysis && typeof data.analysis === "object" ? data.analysis : null;
     if (data.error) container.append(element("p", "review-error", data.error));
 
-    const mapSection = section("态势与方案位置", "review-map-section");
+    const mapSection = section(analysis ? "态势分析地图预览" : "态势与方案位置", "review-map-section");
     mapSection.append(sketch({ markers, shapes, assignments }));
     const legend = element("div", "review-map-legend");
-    for (const [kind, label] of [["friendly", "己方"], ["contact", "接触"], ["selected", "方案选中"], ["area", "拟定区域"]]) {
+    const legendItems = analysis ? [["friendly", "己方"], ["contact", "已探测目标"], ["defense", "防御重心"], ["axis", "可能进攻轴线"], ["core", "核心制空区"]] : [["friendly", "己方"], ["contact", "接触"], ["selected", "方案选中"], ["area", "拟定区域"]];
+    for (const [kind, label] of legendItems) {
       const item = element("span", "", label);
       item.prepend(element("i", kind));
       legend.append(item);
     }
     mapSection.append(legend);
+    if (analysis) mapSection.append(element("p", "review-muted", "地图只绘制回答中提供的有效位置；箭头表示模型推测方向，不是已确认航迹。"));
 
     const summary = section("方案要点", "review-summary-section");
     const decision = data.decision && typeof data.decision === "object" ? data.decision : {};
@@ -346,8 +400,8 @@ const DPOReview = (() => {
       summary.append(list);
     } else summary.append(element("p", "review-muted", "候选回答没有可解析的任务分配。"));
 
-    const layout = element("div", "review-layout");
-    layout.append(mapSection, summary);
+    const layout = element("div", analysis ? "review-layout review-analysis-layout" : "review-layout");
+    layout.append(mapSection, analysis ? analysisSummary(analysis) : summary);
     container.append(layout);
     if (warnings.length) {
       const warningSection = section(`需要核对 · ${warnings.length}`, "review-warning-section");
@@ -386,10 +440,10 @@ const DPOReview = (() => {
     container.append(toolbar, status);
   }
 
-  function mountPanel(card, { caseId, candidate, fetchPreview }) {
+  function mountPanel(card, { caseId, candidate, fetchPreview, analysis = false, expanded = false }) {
     const details = element("details", "review-panel");
-    const summary = element("summary", "review-panel-toggle", "可视化检查");
-    const count = element("span", "review-panel-count", "展开后读取区域与分配");
+    const summary = element("summary", "review-panel-toggle", analysis ? "态势分析 · 文字与地图" : "可视化检查");
+    const count = element("span", "review-panel-count", analysis ? "读取结构化分析" : "展开后读取区域与分配");
     summary.append(count);
     const content = element("div", "review-panel-content");
     content.append(element("p", "review-muted", "展开后读取候选方案和对应态势。"));
@@ -414,17 +468,18 @@ const DPOReview = (() => {
         if (cache.size > 100) cache.delete(cache.keys().next().value);
         if (details.isConnected) {
           renderPreview(content, preview, candidate.id);
-          count.textContent = `${Array.isArray(preview.shapes) ? preview.shapes.length : 0} 区域 · ${Array.isArray(preview.assignments) ? preview.assignments.length : 0} 任务`;
+          count.textContent = preview.analysis ? "态势分析已读取" : `${Array.isArray(preview.shapes) ? preview.shapes.length : 0} 区域 · ${Array.isArray(preview.assignments) ? preview.assignments.length : 0} 任务`;
         }
       } catch (error) {
         if (details.isConnected) content.replaceChildren(element("p", "review-error", `${error.message}；收起后重新展开可重试。`));
       } finally { loading = null; }
     });
+    if (expanded) details.open = true;
     return details;
   }
 
   if (typeof window !== "undefined") window.addEventListener("message", onMoziMessage);
-  return { mountPanel, _test: { loopbackUrl, point, normalizeId, coordinateLabel, previewMessage, validMoziReply } };
+  return { mountPanel, _test: { loopbackUrl, point, normalizeId, coordinateLabel, previewMessage, validMoziReply, sketch, analysisSummary } };
 })();
 
 if (typeof window !== "undefined") window.DPOReview = DPOReview;

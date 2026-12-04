@@ -47,7 +47,7 @@ class ReviewMapTests(unittest.TestCase):
         self.assertEqual(preview["shapes"], [{
             "id": "core_airspace", "name": "候选核心空域", "kind": "circle",
             "center": {"lat": 18.75, "lon": 115.125}, "radius_km": 85.0,
-            "style": "proposed"}])
+            "style": "proposed", "category": "core_airspace"}])
         self.assertEqual(preview["decision"]["core_basis"], "依已知态势设定")
 
     def test_selected_aircraft_resolves_from_nested_blue_units_and_explicit_polygon(self):
@@ -126,6 +126,37 @@ class ReviewMapTests(unittest.TestCase):
                     "_review_enemy_units": [{"guid": "global-red", "lat": 22, "lon": 122}]}
         preview = build_review_map("{}", snapshot)
         self.assertEqual({row["id"] for row in preview["markers"]}, {"friendly", "observed"})
+
+    def test_analysis_geometry_distinguishes_focus_axis_and_core(self):
+        candidate = {"overall_situation": {"assessment": "己方西侧集中", "evidence": [],
+                                            "uncertainty": "仅见当前接触"},
+                     "own_defense_focus": {"assessment": "防御重心", "center": {"lat": 18.5, "lon": 115.5},
+                                           "radius_km": 30, "evidence": [], "uncertainty": "半径待复核"},
+                     "enemy_attack_axis": {"assessment": "可能向西", "start": {"lat": 19, "lon": 117},
+                                           "end": {"lat": 18, "lon": 115}, "evidence": [],
+                                           "uncertainty": "由已探测目标估计"},
+                     "core_airspace": {"center": {"lat": 18.8, "lon": 116.1},
+                                       "radius_km": 65, "basis": "相对位置", "evidence": [],
+                                       "uncertainty": "仅作候选"}}
+        preview = build_review_map(json.dumps(candidate, ensure_ascii=False), raw_frame())
+        self.assertEqual(preview["analysis"]["overall_situation"], candidate["overall_situation"])
+        self.assertEqual([(shape["id"], shape["kind"], shape["category"])
+                          for shape in preview["shapes"]], [
+            ("defense_focus", "circle", "defense_focus"),
+            ("enemy_axis", "line", "attack_axis"),
+            ("core_airspace", "circle", "core_airspace")])
+        self.assertEqual(preview["shapes"][1]["points"], [candidate["enemy_attack_axis"]["start"],
+                                                            candidate["enemy_attack_axis"]["end"]])
+
+    def test_analysis_unknown_geometry_is_not_invented(self):
+        candidate = {"overall_situation": {"assessment": "资料不足"},
+                     "own_defense_focus": {"center": {"lat": 18, "lon": 115}, "radius_km": None},
+                     "enemy_attack_axis": {"start": None, "end": None},
+                     "core_airspace": None}
+        preview = build_review_map(json.dumps(candidate), raw_frame())
+        self.assertEqual(preview["shapes"], [])
+        self.assertEqual([row["id"] for row in preview["markers"] if row["side"] == "analysis"],
+                         ["defense_focus"])
 
 
 if __name__ == "__main__":

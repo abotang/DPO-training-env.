@@ -9,6 +9,7 @@ const state = {
   view: "capture", snapshots: [], templates: [], middleware: null, snapshot: null,
   snapshotRequestedId: null, snapshotVersion: 0, creatingSnapshotCase: false,
   capturing: false, initialAnalyzing: false, importingDemo: false,
+  analysisCaseId: null, analysisDetail: null, analysisVersion: 0,
 };
 const labels = { good: "好", bad: "差", neutral: "待定", pending: "待标注" };
 const demoSample = {
@@ -109,7 +110,7 @@ async function refreshBootstrap() {
   state.providers = data.providers || [];
   state.stats = data.stats || {};
   state.snapshots = data.snapshots || [];
-  state.templates = data.templates || [];
+  state.templates = (data.templates || []).filter(template => template.id !== "demo_joint_initial");
   state.middleware = data.middleware || null;
   for (const key of ["cases", "candidates", "pending", "pairs"]) {
     $(`#stat-${key}`).textContent = Number(state.stats[key] || 0).toLocaleString("zh-CN");
@@ -166,6 +167,11 @@ async function selectCase(id, { keepInputs = false } = {}) {
   if (version !== state.selectionVersion) return;
   state.activeId = id;
   state.detail = detail;
+  if (isAnalysisCase(detail) && (!keepInputs || !state.analysisCaseId || state.analysisCaseId === id)) {
+    state.analysisCaseId = id;
+    state.analysisDetail = detail;
+    renderAnalysisResults();
+  }
   if (!keepInputs) state.view = "annotate";
   if (changed || !keepInputs) {
     $("#chosen-select").value = "";
@@ -180,6 +186,7 @@ async function selectCase(id, { keepInputs = false } = {}) {
 async function refreshCase(id = state.activeId) {
   const selectionVersion = state.selectionVersion;
   await refreshBootstrap();
+  if (id && id === state.analysisCaseId) await refreshAnalysisCase(id);
   if (id && state.activeId === id && state.requestedId === id && selectionVersion === state.selectionVersion) await selectCase(id, { keepInputs: true });
 }
 
@@ -206,9 +213,10 @@ function renderDetail() {
   renderGenerationStatus();
 }
 
-function renderCandidate(candidate, index) {
+function renderCandidate(candidate, index, caseId = state.activeId, analysis = isAnalysisCase(state.detail)) {
   const card = node("article", `candidate-card label-${candidate.label || "pending"}`);
   card.dataset.candidateId = candidate.id;
+  card.dataset.caseId = caseId;
   const header = node("div", "candidate-header");
   header.append(node("span", "candidate-letter", index < 26 ? String.fromCharCode(65 + index) : String(index + 1)));
   const source = node("div", "candidate-source");
@@ -217,8 +225,13 @@ function renderCandidate(candidate, index) {
   title.title = name;
   source.append(title, node("small", "", `${candidate.source === "manual" ? "手动录入" : "模型采集"} · ${dateLabel(candidate.created_at)}`));
   header.append(source, node("span", `label-badge badge-${candidate.label || "pending"}`, labels[candidate.label] || labels.pending));
-  card.append(header, node("pre", "candidate-content", candidate.content));
-  DPOReview.mountPanel(card, { caseId: state.activeId, candidate, fetchPreview: api });
+  card.append(header);
+  if (analysis) {
+    const raw = node("details", "analysis-raw-result");
+    raw.append(node("summary", "", "模型原始回答"), node("pre", "candidate-content", candidate.content));
+    card.append(raw);
+  } else card.append(node("pre", "candidate-content", candidate.content));
+  DPOReview.mountPanel(card, { caseId, candidate, fetchPreview: api, analysis, expanded: analysis });
   const footer = node("div", "candidate-footer");
   const actions = node("div", "label-actions");
   actions.setAttribute("aria-label", `评价回答 ${index + 1}`);
@@ -313,11 +326,19 @@ function renderProviderSelect() {
   if (!state.providers.length) initialSelect.add(new Option("请先在「模型配置」中添加接口", ""));
   else state.providers.forEach(provider => initialSelect.add(new Option(`${provider.name} · ${provider.model}`, provider.id)));
   if (state.providers.some(provider => provider.id === previousInitial)) initialSelect.value = previousInitial;
+  else {
+    const aliyun = state.providers.find(provider => /aliyun|dashscope|阿里|通义/i.test(`${provider.name} ${provider.base_url}`));
+    if (aliyun) initialSelect.value = aliyun.id;
+  }
+  const analysisSelect = $("#analysis-provider");
+  analysisSelect.replaceChildren(...[...initialSelect.options].map(option => new Option(option.text, option.value)));
+  analysisSelect.value = initialSelect.value;
   updateCaptureActionButtons();
   renderGenerationStatus();
 }
 
 function renderGenerationStatus() {
+  renderAnalysisStatus();
   const banner = $("#generation-status");
   const jobs = [...state.jobs.values()].filter(job => job.case_id === state.activeId);
   const running = jobs.some(job => ["queued", "running"].includes(job.status));
@@ -379,6 +400,7 @@ function resetProviderForm(provider = null) {
     form.elements.api_key_env.value = "DPO_API_KEY";
   }
   form.elements.api_key.value = "";
+  form.elements.enable_thinking.value = provider?.enable_thinking == null ? "" : String(provider.enable_thinking);
   $(".form-error", form).textContent = "";
   $("#provider-key-status").textContent = provider ? (provider.key_configured ? "密钥已配置" : "未配置密钥；无需鉴权的本地接口可留空") : "";
   renderProviderList();
@@ -567,7 +589,7 @@ function renderCaptureControls() {
   for (const template of state.templates) templateSelect.add(new Option(`${template.name} · v${template.version}`, template.id));
   if (state.templates.some(template => template.id === previousTemplate)) templateSelect.value = previousTemplate;
   else if (state.templates.length) {
-    templateSelect.value = state.templates.find(item => item.id === "demo_joint_initial")?.id || state.templates[0].id;
+    templateSelect.value = state.templates.find(item => item.id === "situation_analysis_initial")?.id || state.templates[0].id;
     applyPhaseTemplate();
   }
   updatePhaseVersion();
@@ -586,7 +608,7 @@ function applyPhaseTemplate() {
   if (template) {
     const form = $("#snapshot-case-form");
     form.elements.system_prompt.value = template.system_prompt || "";
-    form.elements.instruction.value = template.instruction || "";
+    form.elements.generic_instruction.value = template.instruction || "";
   }
   updatePhaseVersion();
   updateSnapshotCreateButton();
@@ -598,14 +620,16 @@ function updateCaptureActionButtons() {
   $("#capture-now").disabled = pending;
   $("#import-demo-trace").disabled = pending;
   const configured = Boolean(state.providers.length && $("#initial-provider").value);
-  const prompted = Boolean($("#phase-template").value && $("#snapshot-case-form").elements.instruction.value.trim());
+  const prompted = Boolean($("#snapshot-case-form").elements.instruction.value.trim());
   $("#initial-analyze").disabled = pending || !configured || !prompted;
-  $("#initial-analysis-hint").textContent = !configured ? "尚未配置分析模型，请先在右上角“模型配置”中添加接口。" : !prompted ? "请在下方选择阶段模板并填写本次任务提示词。" : "一键分析先校验未推演初始态势，再创建联合指挥 JSON 样本；校验失败不会请求模型。";
+  $("#initial-analysis-hint").textContent = !configured ? "尚未配置分析模型，请先在右上角“模型配置”中添加阿里云接口。" : !prompted ? "态势分析原始要求不可为空。" : "一键分析先校验未推演初始态势，再创建独立态势分析样本；校验失败不会请求模型。";
   updateSnapshotCreateButton();
 }
 
 function snapshotCaseBody(form, snapshotId) {
   const body = Object.fromEntries(new FormData(form));
+  body.instruction = body.generic_instruction || "";
+  delete body.generic_instruction;
   body.snapshot_id = snapshotId;
   body.template_id = $("#phase-template").value;
   body.tags = body.tags.split(/[,，]/).map(tag => tag.trim()).filter(Boolean);
@@ -613,10 +637,9 @@ function snapshotCaseBody(form, snapshotId) {
   return body;
 }
 
-function demoJointCaseBody(form) {
+function analysisCaseBody(form) {
   const body = {
-    template_id: $("#phase-template").value,
-    instruction: form.elements.instruction.value.trim(),
+    instruction: form.elements.instruction.value,
   };
   const title = form.elements.title.value.trim();
   const tags = form.elements.tags.value.split(/[,，]/).map(tag => tag.trim()).filter(Boolean);
@@ -627,9 +650,47 @@ function demoJointCaseBody(form) {
 
 function updateSnapshotCreateButton() {
   const disabled = state.creatingSnapshotCase || state.initialAnalyzing || state.capturing || state.importingDemo ||
-    !state.snapshot || state.snapshotRequestedId !== state.snapshot.id || !$("#phase-template").value;
-  $("#create-from-snapshot").disabled = disabled;
-  $("#create-demo-joint").disabled = disabled;
+    !state.snapshot || state.snapshotRequestedId !== state.snapshot.id;
+  $("#create-from-snapshot").disabled = disabled || !$("#phase-template").value;
+  $("#create-analysis-case").disabled = disabled;
+  $("#analyze-snapshot").disabled = disabled || !$("#analysis-provider").value;
+}
+
+function isAnalysisCase(detail) {
+  return Boolean(detail?.case?.tags?.includes("角色:situation_analysis"));
+}
+
+function renderAnalysisResults() {
+  const detail = state.analysisDetail;
+  $("#analysis-results-panel").classList.toggle("hidden", !detail);
+  if (!detail) return;
+  $("#analysis-result-context").textContent = `${detail.case.title} · 想定时间 ${timeText(detail.context?.scenario_time)} · ${(detail.candidates || []).length} 份回答`;
+  const container = $("#analysis-results");
+  container.replaceChildren();
+  const candidates = detail.candidates || [];
+  if (!candidates.length) container.append(node("p", "candidate-empty", "分析样本已保存。模型回答生成后将在这里显示，可标记好坏并进入完整标注页确认偏好对。"));
+  candidates.forEach((candidate, index) => container.append(renderCandidate(candidate, index, detail.case.id, true)));
+  renderAnalysisStatus();
+}
+
+function renderAnalysisStatus() {
+  const banner = $("#analysis-status");
+  const jobs = [...state.jobs.values()].filter(job => job.case_id === state.analysisCaseId);
+  const job = jobs[jobs.length - 1];
+  banner.classList.toggle("hidden", !job);
+  if (!job) return;
+  const running = ["queued", "running"].includes(job.status);
+  const errors = (job.errors || []).map(error => typeof error === "string" ? error : error.message || error.error || "请求失败");
+  banner.classList.toggle("failed", job.status === "failed" || errors.length > 0);
+  banner.textContent = `${running ? "正在生成态势分析" : "态势分析采集结束"}：已保存 ${job.completed || 0} / ${job.total || 0} 份。${job.error ? `\n${job.error}` : ""}${errors.length ? `\n${errors.join("\n")}` : ""}`;
+}
+
+async function refreshAnalysisCase(id) {
+  const version = ++state.analysisVersion;
+  const detail = await api(`/api/cases/${encodeURIComponent(id)}`);
+  if (version !== state.analysisVersion || id !== state.analysisCaseId) return;
+  state.analysisDetail = detail;
+  renderAnalysisResults();
 }
 
 function renderSnapshot() {
@@ -804,12 +865,12 @@ function bindCaptureEvents() {
     const button = $("#capture-now");
     button.replaceChildren(icon("plus"), document.createTextNode(event.target.checked ? "采集未推演初始态势" : "采集当前阶段态势"));
   });
-  $("#initial-provider").addEventListener("change", updateCaptureActionButtons);
+  $("#initial-provider").addEventListener("change", event => { $("#analysis-provider").value = event.target.value; updateCaptureActionButtons(); });
   $("#snapshot-case-form").elements.instruction.addEventListener("input", () => { updateCaptureActionButtons(); updateSnapshotCreateButton(); });
   $("#initial-analyze").addEventListener("click", event => {
     const form = $("#snapshot-case-form");
     if (!form.reportValidity() || state.initialAnalyzing || state.capturing) return;
-    const caseBody = demoJointCaseBody(form);
+    const caseBody = analysisCaseBody(form);
     const providerId = $("#initial-provider").value;
     const count = Number($("#initial-count").value);
     const generalizationGroup = $("#generalization-group").value.trim();
@@ -827,22 +888,25 @@ function bindCaptureEvents() {
         const captured = await api("/api/middleware/capture", { method: "POST", body: captureBody });
         acceptSnapshot(captured.snapshot);
         savedSnapshotId = captured.snapshot.id;
-        status.textContent = "第 2 / 3 步：初始态势已校验，正在按演示联合指挥 JSON 协议创建样本…";
-        const detail = await api(`/api/snapshots/${encodeURIComponent(savedSnapshotId)}/demo-joint-case`, { method: "POST", body: caseBody });
+        status.textContent = "第 2 / 3 步：初始态势已校验，正在创建独立态势分析样本…";
+        const detail = await api(`/api/snapshots/${encodeURIComponent(savedSnapshotId)}/analysis-case`, { method: "POST", body: caseBody });
         caseId = detail.case.id;
+        state.analysisCaseId = caseId;
+        state.analysisDetail = detail;
+        renderAnalysisResults();
         status.textContent = "第 3 / 3 步：标注样本已保存，正在提交模型分析任务…";
         const job = await api(`/api/cases/${encodeURIComponent(caseId)}/generate`, { method: "POST", body: { provider_id: providerId, count } });
         state.jobs.set(job.job_id, { id: job.job_id, case_id: caseId, status: "queued", completed: 0, total: count });
         pollJob(job.job_id);
         await refreshBootstrap();
-        await selectCase(caseId);
-        status.textContent = "初始态势已采集，联合指挥 JSON 分析已开始；回答将保存到新建标注样本。";
-        toast("联合指挥 JSON 样本已创建，模型分析已开始。");
+        await refreshAnalysisCase(caseId);
+        status.textContent = "初始态势已采集，独立态势分析已开始；结果将在右侧显示。";
+        toast("态势分析样本已创建，模型分析已开始。");
       } catch (error) {
         status.classList.add("failed");
-        status.textContent = `${error.message}${caseId ? "\n态势与联合指挥样本已保存，可在偏好标注页继续采集回答。" : savedSnapshotId ? "\n态势快照已保存。若演示联合指挥协议暂不可用，可在下方选择这份快照并创建通用文字输入样本。" : ""}`;
+        status.textContent = `${error.message}${caseId ? "\n态势分析样本已保存，可在偏好标注页继续采集回答。" : savedSnapshotId ? "\n态势快照已保存，可在右侧重新创建态势分析样本。" : ""}`;
         if (caseId) {
-          try { await refreshBootstrap(); await selectCase(caseId); } catch (_) { /* Keep the original operation error. */ }
+          try { await refreshBootstrap(); await refreshAnalysisCase(caseId); } catch (_) { /* Keep the original operation error. */ }
         }
         throw error;
       } finally { state.initialAnalyzing = false; }
@@ -867,22 +931,48 @@ function bindCaptureEvents() {
       } finally { state.creatingSnapshotCase = false; }
     }, $(".form-error", form)).finally(updateSnapshotCreateButton);
   });
-  $("#create-demo-joint").addEventListener("click", event => {
-    const form = $("#snapshot-case-form");
-    if (!form.reportValidity() || state.creatingSnapshotCase || !state.snapshot || state.snapshotRequestedId !== state.snapshot.id) return;
-    busy(event.currentTarget, async () => {
-      state.creatingSnapshotCase = true;
-      updateSnapshotCreateButton();
-      try {
-        const detail = await api(`/api/snapshots/${encodeURIComponent(state.snapshot.id)}/demo-joint-case`, {
-          method: "POST", body: demoJointCaseBody(form)
-        });
-        await refreshBootstrap();
-        await selectCase(detail.case.id);
-        toast("联合指挥 JSON 样本已创建。现在可以采集模型回答并检查区域与单元分配。");
-      } finally { state.creatingSnapshotCase = false; }
-    }, $(".form-error", form)).finally(updateSnapshotCreateButton);
+  for (const [selector, generate] of [["#create-analysis-case", false], ["#analyze-snapshot", true]]) {
+    $(selector).addEventListener("click", event => {
+      const form = $("#snapshot-case-form");
+      if (!form.reportValidity() || state.creatingSnapshotCase || !state.snapshot || state.snapshotRequestedId !== state.snapshot.id) return;
+      const snapshotId = state.snapshot.id;
+      const body = analysisCaseBody(form);
+      const providerId = $("#analysis-provider").value;
+      const count = Number($("#analysis-count").value);
+      busy(event.currentTarget, async () => {
+        state.creatingSnapshotCase = true;
+        updateSnapshotCreateButton();
+        let created = false;
+        try {
+          const detail = await api(`/api/snapshots/${encodeURIComponent(snapshotId)}/analysis-case`, { method: "POST", body });
+          state.analysisCaseId = detail.case.id;
+          state.analysisDetail = detail;
+          created = true;
+          renderAnalysisResults();
+          if (generate) {
+            const job = await api(`/api/cases/${encodeURIComponent(detail.case.id)}/generate`, { method: "POST", body: { provider_id: providerId, count } });
+            state.jobs.set(job.job_id, { id: job.job_id, case_id: detail.case.id, status: "queued", completed: 0, total: count });
+            renderAnalysisStatus();
+            pollJob(job.job_id);
+          }
+          await refreshBootstrap();
+          toast(generate ? "态势分析已开始，结果将在右侧显示。" : "独立态势分析样本已保存，可进入完整标注页继续采集回答。");
+        } catch (error) {
+          if (created) error.message += " 态势分析样本已保存，可进入完整标注页继续采集回答。";
+          throw error;
+        } finally { state.creatingSnapshotCase = false; }
+      }, $(".form-error", form)).finally(updateSnapshotCreateButton);
+    });
+  }
+  $("#analysis-open-annotation").addEventListener("click", event => {
+    if (state.analysisCaseId) busy(event.currentTarget, () => selectCase(state.analysisCaseId));
   });
+  $("#analysis-provider").addEventListener("change", event => {
+    $("#initial-provider").value = event.target.value;
+    updateCaptureActionButtons();
+  });
+  $("#analysis-count").addEventListener("change", event => { $("#initial-count").value = event.target.value; });
+  $("#initial-count").addEventListener("change", event => { $("#analysis-count").value = event.target.value; });
   $("#open-snapshot-import").addEventListener("click", () => {
     $("#snapshot-import-form").reset();
     $("#snapshot-import-form").elements.generalization_group.value = $("#generalization-group").value;
@@ -934,7 +1024,7 @@ function bindCaptureEvents() {
       const body = Object.fromEntries(new FormData(form));
       if (!body.id) delete body.id;
       const data = await api("/api/templates", { method: "POST", body });
-      state.templates = data.templates;
+      state.templates = data.templates.filter(template => template.id !== "demo_joint_initial");
       resetTemplateForm(data.template);
       renderCaptureControls();
       toast("阶段模板已保存。采集页的本次输入已保留，可选择模板后重新载入。");
@@ -995,23 +1085,25 @@ function bindEvents() {
       toast("候选回答已保存。");
     }, $(".form-error", form));
   });
-  $("#candidates").addEventListener("input", event => {
+  for (const container of [$("#candidates"), $("#analysis-results")]) {
+  container.addEventListener("input", event => {
     if (event.target.matches("textarea")) state.notes.set(event.target.closest("[data-candidate-id]").dataset.candidateId, event.target.value);
   });
-  $("#candidates").addEventListener("click", event => {
+  container.addEventListener("click", event => {
     const button = event.target.closest("[data-label], .save-note");
     if (!button) return;
     const card = button.closest("[data-candidate-id]");
     const candidateId = card.dataset.candidateId;
     if (state.pendingCandidates.has(candidateId)) return;
-    const caseId = state.activeId;
+    const caseId = card.dataset.caseId;
     busy(button, async () => {
       setCandidateBusy(candidateId, true);
       try {
       const note = $("textarea", card).value;
       const body = { note };
       if (button.dataset.label) body.label = button.dataset.label;
-      const affectsPairs = button.dataset.label && state.detail.pairs.some(pair => pair.chosen_id === candidateId || pair.rejected_id === candidateId);
+      const detail = state.analysisDetail?.case.id === caseId ? state.analysisDetail : state.detail;
+      const affectsPairs = button.dataset.label && (detail?.pairs || []).some(pair => pair.chosen_id === candidateId || pair.rejected_id === candidateId);
       await api(`/api/candidates/${encodeURIComponent(candidateId)}`, { method: "PATCH", body });
       state.notes.delete(candidateId);
       await refreshCase(caseId);
@@ -1019,6 +1111,7 @@ function bindEvents() {
       } finally { setCandidateBusy(candidateId, false); }
     });
   });
+  }
   $("#chosen-select").addEventListener("change", updatePairButton);
   $("#rejected-select").addEventListener("change", updatePairButton);
   $("#save-pair").addEventListener("click", event => {
@@ -1078,6 +1171,7 @@ function bindEvents() {
       if (!values.id) delete values.id;
       if (!values.api_key) delete values.api_key;
       for (const key of ["temperature", "max_tokens", "timeout"]) values[key] = Number(values[key]);
+      values.enable_thinking = values.enable_thinking === "" ? null : values.enable_thinking === "true";
       const data = await api("/api/providers", { method: "POST", body: values });
       form.elements.api_key.value = "";
       state.providers = data.providers || [];

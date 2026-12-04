@@ -14,6 +14,8 @@ import threading
 from urllib.parse import urlsplit
 import uuid
 
+from .providers import default_enable_thinking
+
 
 class ValidationError(ValueError):
     pass
@@ -98,7 +100,8 @@ class Store:
                 CREATE TABLE IF NOT EXISTS providers (
                     id TEXT PRIMARY KEY, name TEXT NOT NULL, base_url TEXT NOT NULL,
                     model TEXT NOT NULL, api_key_env TEXT NOT NULL,
-                    temperature REAL NOT NULL, max_tokens INTEGER NOT NULL, timeout REAL NOT NULL
+                    temperature REAL NOT NULL, max_tokens INTEGER NOT NULL, timeout REAL NOT NULL,
+                    enable_thinking INTEGER CHECK(enable_thinking IN (0,1))
                 );
                 CREATE TABLE IF NOT EXISTS reviews (
                     id TEXT PRIMARY KEY, case_id TEXT NOT NULL REFERENCES cases(id),
@@ -108,6 +111,15 @@ class Store:
                 CREATE INDEX IF NOT EXISTS pairs_case ON pairs(case_id);
                 CREATE INDEX IF NOT EXISTS cases_prompt_hash ON cases(prompt_hash);
             """)
+            provider_columns = {row["name"] for row in db.execute("PRAGMA table_info(providers)")}
+            if "enable_thinking" not in provider_columns:
+                db.execute("ALTER TABLE providers ADD COLUMN enable_thinking INTEGER CHECK(enable_thinking IN (0,1))")
+                # Migrate existing Flash configurations once; preserve later explicit
+                # choices, including NULL meaning the provider's default behavior.
+                for row in db.execute("SELECT id,base_url,model FROM providers").fetchall():
+                    thinking = default_enable_thinking(row["base_url"], row["model"])
+                    if thinking is not None:
+                        db.execute("UPDATE providers SET enable_thinking=? WHERE id=?", (int(thinking), row["id"]))
 
     @contextmanager
     def connect(self):
@@ -397,13 +409,20 @@ class Store:
                 raise ValidationError("max_tokens 必须为整数")
             values[field] = int(value) if field == "max_tokens" else value
         secret = data.get("api_key")
+        if "enable_thinking" in data and data["enable_thinking"] is not None and not isinstance(data["enable_thinking"], bool):
+            raise ValidationError("思考模式必须为开启、关闭或接口默认")
         if secret is not None:
             text_field(secret, "API Key", 2000)
             if any(c in secret for c in "\r\n"):
                 raise ValidationError("API Key 中不能包含换行")
         with self.connect() as db:
-            previous = db.execute("SELECT base_url FROM providers WHERE id=?", (identifier,)).fetchone()
-            db.execute("INSERT INTO providers VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,base_url=excluded.base_url,model=excluded.model,api_key_env=excluded.api_key_env,temperature=excluded.temperature,max_tokens=excluded.max_tokens,timeout=excluded.timeout", (identifier, name, base, model, env, values["temperature"], values["max_tokens"], values["timeout"]))
+            previous = db.execute("SELECT base_url,enable_thinking FROM providers WHERE id=?", (identifier,)).fetchone()
+            thinking = data.get("enable_thinking", previous["enable_thinking"] if previous else default_enable_thinking(base, model))
+            db.execute("""INSERT INTO providers (id,name,base_url,model,api_key_env,temperature,max_tokens,timeout,enable_thinking)
+                VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,base_url=excluded.base_url,
+                model=excluded.model,api_key_env=excluded.api_key_env,temperature=excluded.temperature,
+                max_tokens=excluded.max_tokens,timeout=excluded.timeout,enable_thinking=excluded.enable_thinking""",
+                (identifier, name, base, model, env, values["temperature"], values["max_tokens"], values["timeout"], thinking))
         with self._secret_lock:
             if previous and previous["base_url"] != base:
                 self._secrets.pop(identifier, None)
@@ -416,6 +435,8 @@ class Store:
     def get_provider(self, identifier, include_secret=False):
         with self.connect() as db:
             result = dict(self._find(db, "providers", identifier))
+        if result["enable_thinking"] is not None:
+            result["enable_thinking"] = bool(result["enable_thinking"])
         with self._secret_lock:
             secret = self._secrets.get(identifier, "") if self._secret_urls.get(identifier) == result["base_url"] else ""
         result["key_configured"] = bool(secret or os.getenv(result["api_key_env"], ""))

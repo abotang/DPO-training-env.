@@ -150,7 +150,11 @@ def _context(situation):
                 # to a blue active unit. Never walk red.activeUnits.
                 actual = _guid(row.get("actualUnitId") or row.get("ActualUnitID")
                                or row.get("actualUnitGuid"))
-                if str(row.get("SideColor") or "").casefold() == "#ff0000" and actual not in blue_ids:
+                color = str(row.get("SideColor") or row.get("color") or "").strip().casefold()
+                marked_red = color == "#ff0000" or (not color and (
+                    row.get("IsEnemy") is True or row.get("isEnemy") is True or
+                    "红" in str(row.get("SideName") or row.get("sideName") or "")))
+                if marked_red and actual not in blue_ids:
                     add(row, "contact")
     else:
         for rows in (situation.get("units") or {}).values() if isinstance(situation.get("units"), dict) else []:
@@ -199,7 +203,7 @@ def build_review_map(candidate_content: str, situation: dict) -> dict:
     """Return display-only objects; no coordinates are inferred from patterns."""
     parsed, error = _parse(candidate_content)
     markers, units, contacts = _context(situation)
-    result = {"valid_json": parsed is not None, "error": error, "decision": {},
+    result = {"valid_json": parsed is not None, "error": error, "decision": {}, "analysis": {},
               "markers": markers, "shapes": [], "assignments": [], "warnings": []}
     if parsed is None:
         return result
@@ -212,13 +216,41 @@ def build_review_map(candidate_content: str, situation: dict) -> dict:
     result["decision"] = {key: _label(parsed.get(key), "", 1000) for key in
                           ("service", "summary", "situation_assessment", "operation_phase", "main_effort")
                           if isinstance(parsed.get(key), str)}
+    if isinstance(parsed.get("overall_situation"), dict):
+        result["analysis"] = {key: parsed.get(key) for key in
+                              ("overall_situation", "own_defense_focus", "enemy_attack_axis", "core_airspace")}
+        result["decision"]["summary"] = _label(parsed["overall_situation"].get("assessment"), "", 1000)
+        focus = parsed.get("own_defense_focus")
+        if isinstance(focus, dict):
+            location = _position(focus.get("center"))
+            radius = _number(focus.get("radius_km"), 0.001, 10000)
+            if location and radius is not None and len(result["shapes"]) < MAX_SHAPES:
+                result["shapes"].append({"id": "defense_focus", "name": "己方防御重心",
+                    "kind": "circle", "center": location, "radius_km": radius,
+                    "style": "proposed", "category": "defense_focus"})
+            elif location and len(markers) < MAX_MARKERS:
+                markers.append({"id": "defense_focus", "name": "己方防御重心", "kind": "analysis",
+                    "lat": location["lat"], "lon": location["lon"], "side": "analysis",
+                    "selected": True, "role": "defense_focus", "category": "defense_focus"})
+            elif focus.get("center") is not None:
+                warn("己方防御重心坐标无效，未绘制。")
+        axis = parsed.get("enemy_attack_axis")
+        if isinstance(axis, dict):
+            start, end = _position(axis.get("start")), _position(axis.get("end"))
+            if start and end and len(result["shapes"]) < MAX_SHAPES:
+                result["shapes"].append({"id": "enemy_axis", "name": "敌方可能进攻轴线",
+                    "kind": "line", "points": [start, end], "style": "axis",
+                    "category": "attack_axis"})
+            elif axis.get("start") is not None or axis.get("end") is not None:
+                warn("敌方进攻轴线端点无效或不完整，未绘制。")
     core = parsed.get("core_airspace")
     if core is not None:
         center = _position(core.get("center")) if isinstance(core, dict) else None
         radius = _number(core.get("radius_km"), 0.001, 10000) if isinstance(core, dict) else None
         if center and radius is not None:
             result["shapes"].append({"id": "core_airspace", "name": "候选核心空域", "kind": "circle",
-                                     "center": center, "radius_km": radius, "style": "proposed"})
+                                     "center": center, "radius_km": radius, "style": "proposed",
+                                     "category": "core_airspace"})
             result["decision"]["core_basis"] = _label(core.get("basis"), "", 1000)
         else:
             warn("核心空域坐标或半径无效，未绘制。")

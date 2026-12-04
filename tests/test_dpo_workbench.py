@@ -3,6 +3,7 @@
 import json
 import io
 import http.client
+import sqlite3
 import tempfile
 import threading
 import time
@@ -258,6 +259,47 @@ class WorkbenchStoreTests(unittest.TestCase):
         self.assertFalse(restarted.get_provider(provider["id"])["key_configured"])
         self.assertEqual(restarted.get_provider(provider["id"], include_secret=True)["api_key"], "")
 
+    def test_thinking_mode_persists_and_omitted_edit_preserves_choice(self):
+        provider = {"id": "thinking-choice", "name": "思考模式", "base_url": "https://unit.invalid/v1",
+                    "model": "test-model", "api_key_env": ""}
+        for choice in (False, True, None):
+            with self.subTest(choice=choice):
+                public = self.store.save_provider({**provider, "enable_thinking": choice})
+                self.assertIs(public["enable_thinking"], choice)
+                self.assertIs(Store(self.root).get_provider(provider["id"])["enable_thinking"], choice)
+                edited = self.store.save_provider({**provider, "name": "改名后"})
+                self.assertIs(edited["enable_thinking"], choice)
+        for invalid in (0, 1, "false", "true", [], {}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.store.save_provider({**provider, "enable_thinking": invalid})
+
+    def test_old_provider_database_migrates_aliyun_flash_without_changing_other_defaults(self):
+        legacy_dir = self.root / "legacy"
+        legacy_dir.mkdir()
+        with sqlite3.connect(legacy_dir / "workbench.sqlite3") as db:
+            db.execute("""CREATE TABLE providers (id TEXT PRIMARY KEY, name TEXT NOT NULL, base_url TEXT NOT NULL,
+                model TEXT NOT NULL, api_key_env TEXT NOT NULL, temperature REAL NOT NULL,
+                max_tokens INTEGER NOT NULL, timeout REAL NOT NULL)""")
+            db.executemany("INSERT INTO providers VALUES (?,?,?,?,?,?,?,?)", [
+                ("aliyun", "阿里云", "https://example.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+                 "deepseek-v4.1-flash", "DPO_API_KEY", .7, 4096, 120),
+                ("other", "其他接口", "https://unit.invalid/v1", "test-model", "DPO_API_KEY", .7, 4096, 120),
+            ])
+        db.close()
+        migrated = Store(legacy_dir)
+        self.assertIs(migrated.get_provider("aliyun")["enable_thinking"], False)
+        self.assertIsNone(migrated.get_provider("other")["enable_thinking"])
+        configured = migrated.get_provider("aliyun")
+        migrated.save_provider({**configured, "enable_thinking": None})
+        self.assertIsNone(Store(legacy_dir).get_provider("aliyun")["enable_thinking"])
+
+    def test_new_aliyun_flash_provider_defaults_thinking_off(self):
+        provider = self.store.save_provider({
+            "name": "阿里云 Flash", "base_url": "https://example.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+            "model": "deepseek-v4.1-flash", "api_key_env": "",
+        })
+        self.assertIs(provider["enable_thinking"], False)
+
 
 class WorkbenchProviderTests(unittest.TestCase):
     def provider(self):
@@ -311,6 +353,50 @@ class WorkbenchProviderTests(unittest.TestCase):
         with patch("dpo_workbench.providers.urllib.request.build_opener", return_value=invalid):
             with self.assertRaisesRegex(ProviderError, "JSON"):
                 generate_response(self.provider(), '{}', "联合指挥 JSON", json_output=True)
+
+    def test_thinking_mode_is_sent_only_for_an_explicit_boolean(self):
+        for choice in (False, True, None):
+            with self.subTest(choice=choice):
+                opener = self.fake_opener({"choices": [{"message": {"content": "最终回答"}, "finish_reason": "stop"}]})
+                with patch("dpo_workbench.providers.urllib.request.build_opener", return_value=opener):
+                    result = generate_response({**self.provider(), "enable_thinking": choice}, "测试输入")
+                body = json.loads(opener.open.call_args.args[0].data)
+                if choice is None:
+                    self.assertNotIn("enable_thinking", body)
+                else:
+                    self.assertIs(body["enable_thinking"], choice)
+                self.assertIs(result["metadata"]["enable_thinking"], choice)
+
+    def test_aliyun_flash_uses_disabled_thinking_default_and_allows_override(self):
+        aliyun = {**self.provider(), "base_url": "https://example.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+                  "model": "deepseek-v4.1-flash"}
+        for config, expected in ((aliyun, False), ({**aliyun, "enable_thinking": True}, True),
+                                 ({**aliyun, "enable_thinking": None}, None), (self.provider(), None)):
+            with self.subTest(expected=expected, url=config["base_url"]):
+                opener = self.fake_opener({"choices": [{"message": {"content": "最终回答"}, "finish_reason": "stop"}]})
+                with patch("dpo_workbench.providers.urllib.request.build_opener", return_value=opener):
+                    generate_response(config, "测试输入")
+                body = json.loads(opener.open.call_args.args[0].data)
+                if expected is None:
+                    self.assertNotIn("enable_thinking", body)
+                else:
+                    self.assertIs(body["enable_thinking"], expected)
+
+    def test_invalid_thinking_mode_does_not_send_a_request(self):
+        for value in (0, 1, "false", "true", []):
+            with self.subTest(value=value), patch("dpo_workbench.providers.urllib.request.build_opener") as opener:
+                with self.assertRaisesRegex(ProviderError, "思考模式"):
+                    generate_response({**self.provider(), "enable_thinking": value}, "测试输入")
+                opener.assert_not_called()
+
+    def test_reasoning_only_response_is_not_saved_as_a_final_answer(self):
+        opener = self.fake_opener({"choices": [{"message": {
+            "content": "", "reasoning_content": "PRIVATE_REASONING_TEXT",
+        }, "finish_reason": "length"}]})
+        with patch("dpo_workbench.providers.urllib.request.build_opener", return_value=opener):
+            with self.assertRaisesRegex(ProviderError, "仅返回思考内容") as raised:
+                generate_response(self.provider(), "测试输入")
+        self.assertNotIn("PRIVATE_REASONING_TEXT", str(raised.exception))
 
     def test_provider_error_does_not_echo_response_body_or_credentials(self):
         opener = MagicMock()

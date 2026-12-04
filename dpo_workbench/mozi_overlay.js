@@ -161,12 +161,15 @@
   function shapeStyle(shape) {
     var ol = window.ol;
     var core = shape.id === "core_airspace";
-    var color = core ? "#f3c567" : "#5ee4d0";
+    var axis = shape.style === "axis" || /^enemy_axis(?:-|$)/.test(String(shape.id || ""));
+    var defense = shape.id === "defense_focus";
+    var color = core ? "#f3c567" : axis ? "#ff8272" : defense ? "#9e9aff" : "#5ee4d0";
     return new ol.style.Style({
-      fill: new ol.style.Fill({ color: core ? "rgba(243,197,103,0.13)" : "rgba(94,228,208,0.12)" }),
-      stroke: new ol.style.Stroke({ color: color, width: core ? 3 : 2 }),
+      fill: new ol.style.Fill({ color: core ? "rgba(243,197,103,0.13)" : defense ? "rgba(158,154,255,0.12)" : "rgba(94,228,208,0.12)" }),
+      stroke: new ol.style.Stroke({ color: color, width: core || axis ? 3 : 2,
+        lineDash: axis ? [10, 7] : undefined }),
       text: new ol.style.Text({
-        text: text(shape.name, core ? "核心空域" : "任务区域").slice(0, 28),
+        text: text(shape.name, core ? "核心制空区" : axis ? "可能进攻轴线" : defense ? "己方防御重心" : "任务区域").slice(0, 28),
         fill: new ol.style.Fill({ color: "#ffffff" }),
         stroke: new ol.style.Stroke({ color: "#10243a", width: 3 })
       })
@@ -177,19 +180,20 @@
     var ol = window.ol;
     var selected = marker.selected === true;
     var contact = marker.side === "contact";
-    var color = contact ? "#ff8272" : "#72aeff";
-    if (selected) color = contact ? "#ff6666" : "#ffe072";
-    var label = selected ? text(marker.name, "单元") : "";
+    var defense = marker.role === "defense_focus";
+    var color = defense ? "#9e9aff" : contact ? "#ff8272" : "#72aeff";
+    if (selected && !defense) color = contact ? "#ff6666" : "#ffe072";
+    var label = selected || defense ? text(marker.name, defense ? "己方防御重心" : "单元") : "";
     if (mission) label += " · " + mission.slice(0, 18);
     return new ol.style.Style({
       image: new ol.style.Circle({
-        radius: selected ? 9 : 4,
+        radius: defense ? 10 : selected ? 9 : 4,
         fill: new ol.style.Fill({ color: color }),
-        stroke: new ol.style.Stroke({ color: selected ? "#ffffff" : "#13283c", width: selected ? 2 : 1 })
+        stroke: new ol.style.Stroke({ color: selected || defense ? "#ffffff" : "#13283c", width: selected || defense ? 2 : 1 })
       }),
       text: new ol.style.Text({
         text: label.slice(0, 48),
-        offsetY: selected ? -18 : 0,
+        offsetY: selected || defense ? -18 : 0,
         fill: new ol.style.Fill({ color: "#ffffff" }),
         stroke: new ol.style.Stroke({ color: "#10243a", width: 3 })
       })
@@ -245,6 +249,10 @@
         center = coordinate(shape.center);
         var radius = number(shape.radius_km, 0.001, 10000);
         if (center && radius !== null) points = circlePoints(center, radius);
+      } else if (shape.kind === "line" && Array.isArray(shape.points) &&
+                 shape.points.length >= 2 && shape.points.length <= 100) {
+        points = shape.points.map(coordinate);
+        if (points.some(function (point) { return point === null; })) points = null;
       } else if (shape.kind === "polygon" && Array.isArray(shape.points) &&
                  shape.points.length >= 3 && shape.points.length <= 100) {
         points = shape.points.map(coordinate);
@@ -260,7 +268,9 @@
       }
       if (!points) return;
       var projected = points.map(function (point) { return project(point, projection); });
-      var feature = createFeature(new ol.geom.Polygon([projected]),
+      var geometry = shape.kind === "line" ? new ol.geom.LineString(projected) :
+        new ol.geom.Polygon([projected]);
+      var feature = createFeature(geometry,
         text(shape.name, "任务区域"), shapeStyle(shape));
       shapeFeatures.push(feature);
       shapeCenters.set(String(shape.id || ""), center);
@@ -278,7 +288,7 @@
       var feature = createFeature(new ol.geom.Point(projected),
         text(marker.name, "单元"), markerStyle(marker, missionNames.get(key)));
       markerFeatures.push(feature);
-      if (marker.selected === true) focusPoints.push(projected);
+      if (marker.selected === true || marker.role === "defense_focus") focusPoints.push(projected);
       validMarkers += 1;
     });
 

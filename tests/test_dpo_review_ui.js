@@ -39,16 +39,20 @@ assert.ok(html.includes('id="import-demo-trace"'));
 const app = fs.readFileSync(path.join(__dirname, "..", "dpo_workbench", "web", "app.js"), "utf8");
 assert.ok(app.includes('api("/api/import/demo-trace", { method: "POST", body: {} })'));
 assert.ok(app.includes("DPOReview.mountPanel(card"));
-assert.ok(html.includes('id="create-demo-joint"'));
+assert.ok(!html.includes('id="create-demo-joint"'));
+assert.ok(html.includes('id="create-analysis-case"'));
+assert.ok(html.includes('id="analyze-snapshot"'));
 assert.ok(html.includes("创建通用文字输入样本"));
-assert.equal((app.match(/\/demo-joint-case/g) || []).length, 2, "both saved-snapshot and one-click paths use the joint protocol");
-const bodySource = app.match(/function demoJointCaseBody\(form\) \{[\s\S]*?\n\}/)?.[0];
+assert.ok(!html.includes("联合指挥"));
+assert.equal((app.match(/\/analysis-case/g) || []).length, 2, "saved-snapshot and one-click paths both create independent analysis cases");
+assert.ok(!app.includes("/demo-joint-case"));
+const bodySource = app.match(/function analysisCaseBody\(form\) \{[\s\S]*?\n\}/)?.[0];
 assert.ok(bodySource);
-const demoJointCaseBody = new Function("$", `${bodySource}; return demoJointCaseBody;`)(() => ({ value: "template-1" }));
-assert.deepEqual(demoJointCaseBody({ elements: {
-  instruction: { value: "  生成任务 JSON  " }, title: { value: "  初始态势 " },
-  tags: { value: "第一批，海空" }, system_prompt: { value: "不应覆盖真实 joint system" }
-} }), { template_id: "template-1", instruction: "生成任务 JSON", title: "初始态势", tags: ["第一批", "海空"] });
+const analysisCaseBody = new Function(`${bodySource}; return analysisCaseBody;`)();
+assert.deepEqual(analysisCaseBody({ elements: {
+  instruction: { value: " 用户原话应保留空格 " }, title: { value: "  初始态势 " },
+  tags: { value: "第一批，分析" }, system_prompt: { value: "不覆盖独立分析系统协议" }
+} }), { instruction: " 用户原话应保留空格 ", title: "初始态势", tags: ["第一批", "分析"] });
 
 class FakeElement {
   constructor(tag) {
@@ -136,6 +140,30 @@ function descendants(root, predicate) {
   assert.equal(moziWindow.sent[1].message.payload, null);
   messages.message({ source: moziWindow, origin: "http://127.0.0.1:8082", data: { type: "dpo-preview-applied", version: 1, token: handshakeToken, candidate_id: undefined } });
   assert.ok(descendants(panel, node => node.className.includes("review-mozi-status"))[0].textContent.includes("已清除"));
+  const analysisCard = new FakeElement("article");
+  const analysisPreview = {
+    analysis: {
+      overall_situation: { assessment: "<script>输入文本不能执行</script>", evidence: [{source:"scenario_time",guid:null,fact:"输入时间信息"}], uncertainty: "可见信息有限" },
+      own_defense_focus: { assessment: "已知位置的分析", center:{lon:10,lat:20},radius_km:null,evidence:[],uncertainty:"" },
+      enemy_attack_axis: { assessment: "仅作为推测",start:{lon:11,lat:21},end:{lon:10,lat:20},evidence:[],uncertainty:"方向尚未确认" },
+      core_airspace: null
+    },
+    markers:[{id:"defense_focus",category:"defense_focus",side:"analysis",lon:10,lat:20}],
+    shapes:[{id:"enemy_axis",category:"attack_axis",kind:"line",points:[{lon:11,lat:21},{lon:10,lat:20}],name:"可能轴线"}],assignments:[],warnings:[]
+  };
+  const analysisPanel = window.DPOReview.mountPanel(analysisCard, {caseId:"analysis-case",candidate:{id:"analysis-1"},analysis:true,expanded:true,fetchPreview:async()=>analysisPreview});
+  assert.equal(analysisPanel.open,true);
+  await analysisPanel.listeners.toggle();
+  assert.equal(descendants(analysisPanel,node=>node.tagName==='polyline' && node.attributes.class==='review-map-axis').length,1);
+  assert.equal(descendants(analysisPanel,node=>node.tagName==='polygon' && node.attributes.class==='review-map-axis-arrow').length,1);
+  assert.equal(descendants(analysisPanel,node=>node.className==='review-analysis-item').length,4);
+  assert.ok(analysisPanel.textContent.includes("输入时间信息"));
+  assert.ok(analysisPanel.textContent.includes("方向尚未确认"));
+  assert.ok(analysisPanel.textContent.includes("未提供足够信息"));
+  assert.equal(descendants(analysisPanel,node=>node.tagName==='script').length,0);
+  assert.ok(analysisPanel.textContent.includes("<script>输入文本不能执行</script>"),"analysis text is rendered as literal text");
+  const invalidSketch=review.sketch({markers:[],shapes:[{kind:"line",points:[{lon:999,lat:20},{lon:10,lat:20}]}]});
+  assert.equal(descendants(invalidSketch,node=>node.tagName==='polyline').length,0);
   delete global.document;
   delete global.window;
   delete global.localStorage;

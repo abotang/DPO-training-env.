@@ -1,0 +1,180 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const root = path.join(__dirname, "..", "dpo_workbench", "web");
+const html = fs.readFileSync(path.join(root, "index.html"), "utf8");
+const source = fs.readFileSync(path.join(root, "app.js"), "utf8").replace(/\nstart\(\);\s*$/, "\n");
+const originalPrompt = "拿到态势数据分析态势，明确已方防御重心，敌方进攻轴线，整个战场态势的核心制空区在哪里";
+assert.ok(html.includes(originalPrompt), "the user's original wording remains unchanged");
+assert.ok(html.includes('id="analysis-user-prompt"'));
+assert.ok(!html.includes("联合指挥"));
+assert.ok(!html.includes('id="create-demo-joint"'));
+assert.ok(html.includes('name="enable_thinking"'));
+const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map(match => match[1]);
+assert.equal(ids.length, new Set(ids).size, "HTML IDs stay unique");
+for (const [, id] of source.matchAll(/\$\("#([A-Za-z0-9_-]+)"/g)) {
+  assert.ok(ids.includes(id), `missing HTML binding: ${id}`);
+}
+
+const elements = new Map();
+function element(key) {
+  if (elements.has(key)) return elements.get(key);
+  const classes = new Set();
+  const result = {
+    key, value: "", textContent: "", checked: true, disabled: false,
+    children: [], dataset: {}, listeners: {},
+    classList: {
+      add(...values) { values.forEach(value => classes.add(value)); },
+      remove(...values) { values.forEach(value => classes.delete(value)); },
+      toggle(value, force) { if (force) classes.add(value); else classes.delete(value); }
+    },
+    setAttribute() {}, removeAttribute() {},
+    replaceChildren(...children) { this.children = children; this.textContent = ""; },
+    append(...children) { this.children.push(...children); },
+    addEventListener(type, callback) { this.listeners[type] = callback; },
+    querySelector(selector) { return element(`${key} ${selector}`); },
+    querySelectorAll() { return []; },
+    reportValidity() { return true; }, reset() {}, close() {},
+    elements: new Proxy({}, { get: (_object, field) => element(`${key} field ${String(field)}`) })
+  };
+  elements.set(key, result);
+  return result;
+}
+const context = vm.createContext({
+  document: { querySelector: element, querySelectorAll: () => [], createElement: tag => element(`created-${tag}-${Math.random()}`) },
+  Map, Set, console, setTimeout, originalPrompt, assert, element,
+  FormData: class {
+    constructor(form) { this.form = form; }
+    *[Symbol.iterator]() { yield* Object.entries(this.form.fields || {}); }
+  }
+});
+vm.runInContext(source, context);
+
+(async () => {
+  await vm.runInContext(`(async () => {
+    bindEvents();
+    toast = () => {};
+    refreshBootstrap = async () => {};
+    renderAnalysisResults = () => {};
+    renderAnalysisStatus = () => {};
+    refreshAnalysisCase = async () => {};
+    acceptSnapshot = snapshot => { state.snapshot = snapshot; state.snapshotRequestedId = snapshot.id; };
+    pollJob = () => {};
+    const originalSelectCase = selectCase;
+    let navigation = 0;
+    selectCase = async () => { navigation += 1; };
+    const settle = () => new Promise(resolve => setTimeout(resolve, 0));
+    state.providers = [{ id: 'aliyun' }];
+    $('#initial-provider').value = 'aliyun';
+    $('#analysis-provider').value = 'aliyun';
+    $('#initial-count').value = '2';
+    $('#analysis-count').value = '2';
+    $('#phase-template').value = 'situation_analysis_initial';
+    const form = $('#snapshot-case-form');
+    form.elements.instruction.value = originalPrompt;
+    form.elements.title.value = '';
+    form.elements.tags.value = 'first, analysis';
+    $('#generalization-group').value = 'layout-family';
+
+    let calls = [];
+    api = async (url, options) => { calls.push({url, body: options.body}); throw Error('initial gate failed'); };
+    $('#initial-analyze').listeners.click({currentTarget: $('#initial-analyze')});
+    await settle();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, '/api/middleware/capture');
+    assert.equal(calls[0].body.initial_only, true);
+    assert.equal(calls[0].body.generalization_group, 'layout-family');
+
+    let captured;
+    calls = [];
+    api = async (url, options) => {
+      calls.push({url, body: options?.body});
+      if (url === '/api/middleware/capture') return new Promise(resolve => { captured = resolve; });
+      if (url === '/api/snapshots/snapshot-a/analysis-case') return {case:{id:'analysis-a',tags:['角色:situation_analysis']}, candidates:[], pairs:[]};
+      if (url === '/api/cases/analysis-a/generate') return {job_id:'analysis-job'};
+      throw Error('unexpected API ' + url);
+    };
+    $('#initial-analyze').listeners.click({currentTarget: $('#initial-analyze')});
+    form.elements.instruction.value = 'later field mutation';
+    $('#generalization-group').value = 'later-group';
+    $('#initial-provider').value = 'later-provider';
+    captured({snapshot:{id:'snapshot-a'}});
+    await settle();
+    assert.equal(calls.map(call => call.url).join('|'), '/api/middleware/capture|/api/snapshots/snapshot-a/analysis-case|/api/cases/analysis-a/generate');
+    assert.equal(calls[1].body.instruction, originalPrompt);
+    assert.equal(calls[2].body.provider_id, 'aliyun');
+    assert.equal(calls[2].body.count, 2);
+    assert.equal(state.analysisCaseId, 'analysis-a');
+    assert.equal(navigation, 0, 'one-click results stay in the right-hand analysis workspace');
+
+    form.elements.instruction.value = originalPrompt;
+    calls = [];
+    api = async (url, options) => {
+      calls.push({url,body:options?.body});
+      if (url.endsWith('/analysis-case')) return {case:{id:'analysis-b',tags:['角色:situation_analysis']},candidates:[],pairs:[]};
+      return {job_id:'job-b'};
+    };
+    $('#create-analysis-case').listeners.click({currentTarget: $('#create-analysis-case')});
+    await settle();
+    assert.equal(calls.length, 1, 'creating a sample alone never calls the cloud model');
+    assert.equal(calls[0].url, '/api/snapshots/snapshot-a/analysis-case');
+
+    calls = [];
+    $('#analyze-snapshot').listeners.click({currentTarget: $('#analyze-snapshot')});
+    await settle();
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].url, '/api/snapshots/snapshot-a/analysis-case');
+    assert.equal(calls[1].url, '/api/cases/analysis-b/generate');
+
+    let refreshedCase;
+    refreshCase = async id => { refreshedCase = id; };
+    state.activeId = 'unrelated-case';
+    state.detail = {case:{id:'unrelated-case'},pairs:[]};
+    state.analysisDetail = {case:{id:'analysis-b'},pairs:[]};
+    const card = element('inline-card');
+    card.dataset = {caseId:'analysis-b',candidateId:'candidate-b'};
+    card.querySelector = () => ({value:'依据来自输入'});
+    const label = element('inline-label');
+    label.dataset = {label:'good'};
+    label.closest = () => card;
+    const event = {target:{closest:()=>label}};
+    calls = [];
+    api = async (url, options) => { calls.push({url,body:options.body}); return {}; };
+    $('#analysis-results').listeners.click(event);
+    await settle();
+    assert.equal(calls[0].url, '/api/candidates/candidate-b');
+    assert.equal(calls[0].body.label, 'good');
+    assert.equal(refreshedCase, 'analysis-b', 'inline labels refresh their own analysis case, not the currently selected sidebar case');
+
+    renderProviderList = () => {};
+    renderProviderSelect = () => {};
+    resetProviderForm({id:'provider-a',enable_thinking:false});
+    assert.equal($('#provider-form').elements.enable_thinking.value, 'false');
+    resetProviderForm({id:'provider-a',enable_thinking:null});
+    assert.equal($('#provider-form').elements.enable_thinking.value, '');
+    const providerForm = $('#provider-form');
+    providerForm.fields = {id:'provider-a',name:'test',base_url:'https://example.invalid/v1',model:'model',api_key_env:'',api_key:'',temperature:'0.7',max_tokens:'2048',timeout:'120',enable_thinking:'false'};
+    api = async (url, options) => { calls=[{url,body:options.body}];return {provider:{id:'provider-a'},providers:[{id:'provider-a',enable_thinking:options.body.enable_thinking}]}; };
+    providerForm.listeners.submit({preventDefault(){},currentTarget:providerForm});
+    await settle();
+    assert.equal(calls[0].body.enable_thinking, false);
+    providerForm.fields.enable_thinking = '';
+    providerForm.listeners.submit({preventDefault(){},currentTarget:providerForm});
+    await settle();
+    assert.equal(calls[0].body.enable_thinking, null);
+    renderCaseList = () => {};
+    renderDetail = () => {};
+    state.analysisCaseId = 'analysis-new';
+    state.analysisDetail = {case:{id:'analysis-new'}};
+    api = async () => ({case:{id:'analysis-old',tags:['角色:situation_analysis']},candidates:[],pairs:[]});
+    await originalSelectCase('analysis-old', {keepInputs:true});
+    assert.equal(state.analysisCaseId, 'analysis-new', 'background refresh of an older sidebar case must not replace the new right-hand analysis');
+    await originalSelectCase('analysis-old');
+    assert.equal(state.analysisCaseId, 'analysis-old', 'explicit user selection may load that analysis into the right-hand result area');
+  })()`, context);
+  console.log("DPO independent analysis UI tests passed");
+})().catch(error => { console.error(error); process.exitCode = 1; });
