@@ -162,6 +162,35 @@ function descendants(root, predicate) {
   assert.ok(analysisPanel.textContent.includes("未提供足够信息"));
   assert.equal(descendants(analysisPanel,node=>node.tagName==='script').length,0);
   assert.ok(analysisPanel.textContent.includes("<script>输入文本不能执行</script>"),"analysis text is rendered as literal text");
+  const textOnlyCard = new FakeElement("article");
+  const textOnlyPanel = window.DPOReview.mountPanel(textOnlyCard, {
+    caseId: "text-case", candidate: { id: "text-only" }, analysis: true, textAnalysis: true,
+    expanded: true, fetchPreview: async () => ({
+      analysis_output_format: "text", error: "", analysis: {}, warnings: [],
+      markers: [{ id: "blue-1", side: "friendly", name: "己方单元", lon: 115, lat: 18 }],
+      shapes: [], assignments: []
+    })
+  });
+  await textOnlyPanel.listeners.toggle();
+  assert.ok(textOnlyPanel.textContent.includes("地图核对"));
+  assert.ok(textOnlyPanel.textContent.includes("仅显示快照中已有的己方单元"));
+  assert.equal(descendants(textOnlyPanel, node => node.className === "review-analysis-item").length, 0,
+    "plain text does not show legacy structured JSON placeholders");
+  const unavailableMap = descendants(textOnlyPanel, node => node.className.includes("review-open-mozi"))[0];
+  assert.equal(unavailableMap.disabled, true, "snapshot markers alone do not imply an answer area");
+  const positionedCard = new FakeElement("article");
+  const positionedPanel = window.DPOReview.mountPanel(positionedCard, {
+    caseId: "text-case", candidate: { id: "text-positioned" }, analysis: true, textAnalysis: true,
+    expanded: true, fetchPreview: async () => ({
+      analysis_output_format: "text", error: "", warnings: [], markers: [], assignments: [],
+      shapes: [{ id: "core_airspace", category: "core_airspace", kind: "circle", name: "核心制空区",
+        center: { lon: 116, lat: 19 }, radius_km: 40 }]
+    })
+  });
+  await positionedPanel.listeners.toggle();
+  assert.equal(descendants(positionedPanel, node => node.tagName === "circle" && node.attributes.class === "review-map-core").length, 1);
+  assert.equal(descendants(positionedPanel, node => node.className.includes("review-open-mozi"))[0].disabled, false,
+    "explicitly stated candidate geometry remains available on the Mozi map");
   const invalidSketch=review.sketch({markers:[],shapes:[{kind:"line",points:[{lon:999,lat:20},{lon:10,lat:20}]}]});
   assert.equal(descendants(invalidSketch,node=>node.tagName==='polyline').length,0);
   delete global.document;

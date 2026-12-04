@@ -9,7 +9,9 @@ import re
 
 from .store import Store, ValidationError, now, normalized, prompt_key, text_field, uid
 from .visibility import sanitize_situation
-from .analysis_agent import ANALYSIS_INSTRUCTION, ANALYSIS_SYSTEM, build_analysis_prompt
+from .analysis_agent import (ANALYSIS_INSTRUCTION, ANALYSIS_SYSTEM,
+                             LEGACY_ANALYSIS_INSTRUCTION, LEGACY_ANALYSIS_SYSTEM,
+                             build_analysis_prompt)
 
 
 MAX_SNAPSHOT_CHARS = 1024 * 1024
@@ -174,6 +176,14 @@ class ScenarioStore(Store):
             db.execute("INSERT OR IGNORE INTO phase_templates VALUES (?,?,?,?,?,?)", (
                 "situation_analysis_initial", "态势分析 · 初始阶段", ANALYSIS_SYSTEM,
                 ANALYSIS_INSTRUCTION, 1, now()))
+            # Only replace the untouched built-in JSON prompt. Historical cases
+            # keep their frozen system/user messages and version 1 context.
+            db.execute("""UPDATE phase_templates SET system_prompt=?,instruction=?,version=2,updated_at=?
+                WHERE id='situation_analysis_initial' AND version=1
+                    AND system_prompt=? AND instruction=?""", (
+                ANALYSIS_SYSTEM, ANALYSIS_INSTRUCTION, now(),
+                LEGACY_ANALYSIS_SYSTEM, LEGACY_ANALYSIS_INSTRUCTION,
+            ))
             # Retire the old built-in template without breaking historical
             # case_context foreign keys. The copied legacy row is hidden from
             # new template selection but remains available for old case reads.
@@ -416,18 +426,24 @@ class ScenarioStore(Store):
             template = dict(self._find(db, "phase_templates", "situation_analysis_initial"))
             instruction = data.get("instruction", ANALYSIS_INSTRUCTION)
             prompt = build_analysis_prompt(snapshot, instruction)
-            system = text_field(template["system_prompt"], "态势分析系统提示词", 40000, True)
+            # The independent analysis agent has a fixed text contract. A
+            # previously customized template must not silently force JSON on
+            # new cases; only its phase identity/version is retained here.
+            system = ANALYSIS_SYSTEM
             digest = prompt_key(system, prompt)
-            previous = db.execute("""SELECT c.id FROM cases c JOIN case_context x ON x.case_id=c.id
+            previous_rows = db.execute("""SELECT c.id,c.tags FROM cases c JOIN case_context x ON x.case_id=c.id
                 WHERE c.prompt_hash=? AND c.system_prompt=? AND c.prompt=?
-                    AND x.snapshot_id=? AND x.template_id='situation_analysis_initial' LIMIT 1""",
-                (digest, system, prompt, snapshot_id)).fetchone()
+                    AND x.snapshot_id=? AND x.template_id='situation_analysis_initial'""",
+                (digest, system, prompt, snapshot_id)).fetchall()
+            previous = next((row for row in previous_rows
+                             if "输出格式:纯文本" in json.loads(row["tags"])), None)
             if previous:
                 case_id = previous["id"]
             else:
                 default_title = f"{snapshot['scenario_name']} · {snapshot['scenario_time']} · 态势分析"[:160]
                 title = data.get("title") or default_title
-                tags = ["角色:situation_analysis", f"游戏时间:{snapshot['scenario_time']}"[:60], *extra_tags]
+                tags = ["角色:situation_analysis", "输出格式:纯文本",
+                        f"游戏时间:{snapshot['scenario_time']}"[:60], *extra_tags]
                 case_id = self._insert_case(db, {"title": title, "prompt": prompt,
                     "system_prompt": system, "tags": tags})
                 db.execute("INSERT INTO case_context VALUES (?,?,?,?,?,?,?)", (
@@ -488,6 +504,9 @@ class ScenarioStore(Store):
         result = super().get_case(identifier)
         with self.connect() as db:
             result["context"] = self._contexts(db, identifier).get(identifier)
+        if result["context"] and result["context"]["template_id"] == "situation_analysis_initial":
+            result["context"]["analysis_output_format"] = (
+                "text" if "输出格式:纯文本" in result["case"]["tags"] else "json")
         return result
 
     def list_cases(self, search="", status="all"):
@@ -496,10 +515,14 @@ class ScenarioStore(Store):
             contexts = self._contexts(db)
         for row in rows:
             context = contexts.get(row["id"])
+            if context and context["template_id"] == "situation_analysis_initial":
+                context["analysis_output_format"] = (
+                    "text" if "输出格式:纯文本" in row["tags"] else "json")
             row["context"] = None if context is None else {key: context[key] for key in (
                 "snapshot_id", "scenario_name", "scenario_id", "scenario_time", "received_at", "phase_name",
                 "template_id", "template_version", "start_time", "elapsed_seconds", "source", "time_source", "generalization_group",
-            )}
+                "analysis_output_format",
+            ) if key in context}
         return rows
 
     def _paired_rows(self):

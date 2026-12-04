@@ -214,6 +214,17 @@ vm.runInContext(source.slice(continueStart, continueEnd), context);
     await right.dispatch('click',{target:save});await settle();
     assert.equal(candidateFlowFor('case-a').activeId,'fresh-a','saving only a note does not advance');
     assert.equal(detail.candidates.find(item=>item.id==='fresh-a').note,'keep this draft');
+
+    const textDetail={case:{id:'case-text',title:'Text analysis',tags:['角色:situation_analysis','输出格式:纯文本']},
+      context:{analysis_output_format:'text',scenario_time:'start'},pairs:[],candidates:[
+        {id:'text-a',case_id:'case-text',content:'【整体态势】己方西侧分布；【核心制空区】证据不足，无法定位。',
+         model:'teacher',source:'cloud',label:'pending',note:'',created_at:'2026-01-01T00:00:11Z'}]};
+    state.analysisCaseId='case-text';state.analysisDetail=textDetail;
+    renderCandidateFlow(right,textDetail,true);
+    const textCard=right.querySelector('.candidate-card');
+    assert.ok(textCard.querySelector('.analysis-text-answer').textContent.includes('己方西侧分布'));
+    assert.equal(textCard.querySelector('.analysis-raw-result'),null,'new prose is visible directly, without a raw JSON disclosure');
+    assert.equal(textCard.querySelector('.review-panel').open,false,'map review starts collapsed below the readable answer');
   })()`, context);
   console.log("DPO compact candidate evaluation flow tests passed");
 })().catch(error => { console.error(error); process.exitCode = 1; });

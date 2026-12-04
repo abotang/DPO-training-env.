@@ -13,11 +13,13 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from dpo_workbench.analysis_agent import (ANALYSIS_INSTRUCTION, AnalysisError,
+from dpo_workbench.analysis_agent import (ANALYSIS_INSTRUCTION, LEGACY_ANALYSIS_INSTRUCTION,
+                                          LEGACY_ANALYSIS_SYSTEM, AnalysisError,
                                           build_analysis_prompt, validate_analysis_json)
 from dpo_workbench.providers import GenerationManager
 from dpo_workbench.scenario_store import ScenarioStore
 from dpo_workbench.server import Handler
+from dpo_workbench.store import Store
 
 
 def raw_situation():
@@ -61,6 +63,17 @@ class AnalysisAgentTests(unittest.TestCase):
 
     def case(self):
         return self.store.create_analysis_case(self.snapshot["id"], {})
+
+    def legacy_json_case(self):
+        prompt = build_analysis_prompt(self.snapshot, LEGACY_ANALYSIS_INSTRUCTION)
+        old = Store.create_case(self.store, {"prompt": prompt,
+            "system_prompt": LEGACY_ANALYSIS_SYSTEM, "tags": ["角色:situation_analysis"]})
+        case_id = old["case"]["id"]
+        with self.store.connect() as db:
+            db.execute("INSERT INTO case_context VALUES (?,?,?,?,?,?,?)", (
+                case_id, self.snapshot["id"], "situation_analysis_initial", 1,
+                "态势分析 · 初始阶段", LEGACY_ANALYSIS_INSTRUCTION, "legacy-group"))
+        return self.store.get_case(case_id)
 
     def test_case_freezes_exact_user_instruction_and_only_blue_visible_facts(self):
         detail = self.case()
@@ -136,7 +149,7 @@ class AnalysisAgentTests(unittest.TestCase):
             build_analysis_prompt(unsafe)
 
     def test_generate_keeps_bad_json_schema_for_human_negative_label(self):
-        case_id = self.case()["case"]["id"]
+        case_id = self.legacy_json_case()["case"]["id"]
         provider = self.store.save_provider({"name": "本机模拟", "base_url": "http://127.0.0.1:1/v1",
                                              "model": "mock-model", "api_key_env": ""})
         manager = GenerationManager(self.store)
@@ -166,14 +179,28 @@ class AnalysisAgentTests(unittest.TestCase):
         status, detail = handler._route("POST")
         self.assertEqual(status, 201)
         self.assertEqual(detail["context"]["template_id"], "situation_analysis_initial")
+        self.assertEqual(detail["context"]["analysis_output_format"], "text")
         case_id = detail["case"]["id"]
-        candidate = self.store.add_candidate(case_id, {"content": json.dumps(good_answer(), ensure_ascii=False)})["candidates"][0]
+        text_answer = ("【整体态势】\n己方与接触分处两侧。\n"
+                       "【己方防御重心】\n中心：北纬18度，东经115度\n半径：35千米\n"
+                       "【敌方可能进攻轴线】\n起点：北纬19度，东经117度\n终点：北纬18度，东经115度\n"
+                       "【核心制空区】\n中心：北纬18.5度，东经116度\n半径：55千米")
+        candidate = self.store.add_candidate(case_id, {"content": text_answer})["candidates"][0]
         handler.path = f"/api/cases/{case_id}/preview/{candidate['id']}"
         status, preview = handler._route("GET")
         self.assertEqual(status, 200)
-        self.assertTrue(preview["schema_valid"])
+        self.assertEqual(preview["analysis_output_format"], "text")
         self.assertIn("enemy_axis", {shape["id"] for shape in preview["shapes"]})
         self.assertIn("core_airspace", {shape["id"] for shape in preview["shapes"]})
+        old = self.legacy_json_case()
+        old_id = old["case"]["id"]
+        old_candidate = self.store.add_candidate(old_id, {
+            "content": json.dumps(good_answer(), ensure_ascii=False)})["candidates"][0]
+        handler.path = f"/api/cases/{old_id}/preview/{old_candidate['id']}"
+        status, old_preview = handler._route("GET")
+        self.assertEqual(status, 200)
+        self.assertEqual(old_preview["analysis_output_format"], "json")
+        self.assertTrue(old_preview["schema_valid"])
         handler.server.manager = GenerationManager(self.store)
         self.addCleanup(handler.server.manager.close)
         handler.path = f"/api/candidates/{candidate['id']}"

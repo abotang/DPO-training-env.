@@ -8,8 +8,13 @@ const vm = require("node:vm");
 const root = path.join(__dirname, "..", "dpo_workbench", "web");
 const html = fs.readFileSync(path.join(root, "index.html"), "utf8");
 const source = fs.readFileSync(path.join(root, "app.js"), "utf8").replace(/\nstart\(\);\s*$/, "\n");
-const originalPrompt = "拿到态势数据分析态势，明确已方防御重心，敌方进攻轴线，整个战场态势的核心制空区在哪里";
-assert.ok(html.includes(originalPrompt), "the user's original wording remains unchanged");
+const originalPrompt = /<textarea id="analysis-user-prompt"[^>]*>([\s\S]*?)<\/textarea>/.exec(html)?.[1];
+assert.ok(originalPrompt, "the analysis editor contains a default instruction");
+for (const heading of ["【整体态势】", "【己方防御重心】", "【敌方可能进攻轴线】", "【核心制空区】"]) {
+  assert.ok(originalPrompt.includes(heading), `missing Chinese section: ${heading}`);
+}
+assert.ok(originalPrompt.includes("只输出上述中文文本"));
+assert.ok(!originalPrompt.includes("mission_intents"));
 assert.ok(html.includes('id="analysis-user-prompt"'));
 assert.ok(!/<textarea id="analysis-user-prompt"[^>]*readonly/.test(html), "analysis prompt can be edited for a new round");
 assert.ok(html.includes('id="analysis-delete-case"'));

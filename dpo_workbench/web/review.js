@@ -350,27 +350,30 @@ const DPOReview = (() => {
     return container;
   }
 
-  function renderPreview(container, preview, candidateId) {
+  function renderPreview(container, preview, candidateId, textAnalysis = false) {
     container.replaceChildren();
     const data = preview && typeof preview === "object" ? preview : {};
+    const plainText = textAnalysis || data.analysis_output_format === "text";
     const markers = Array.isArray(data.markers) ? data.markers : [];
     const shapes = Array.isArray(data.shapes) ? data.shapes : [];
     const assignments = Array.isArray(data.assignments) ? data.assignments : [];
     const warnings = Array.isArray(data.warnings) ? data.warnings : [];
-    const analysis = data.analysis && typeof data.analysis === "object" ? data.analysis : null;
+    const analysis = !plainText && data.analysis && typeof data.analysis === "object" ? data.analysis : null;
     if (data.error) container.append(element("p", "review-error", data.error));
 
-    const mapSection = section(analysis ? "态势分析地图预览" : "态势与方案位置", "review-map-section");
+    const mapSection = section(analysis || plainText ? "态势分析地图预览" : "态势与方案位置", "review-map-section");
     mapSection.append(sketch({ markers, shapes, assignments }));
     const legend = element("div", "review-map-legend");
-    const legendItems = analysis ? [["friendly", "己方"], ["contact", "已探测目标"], ["defense", "防御重心"], ["axis", "可能进攻轴线"], ["core", "核心制空区"]] : [["friendly", "己方"], ["contact", "接触"], ["selected", "方案选中"], ["area", "拟定区域"]];
+    const legendItems = analysis || plainText ? [["friendly", "己方"], ["contact", "已探测目标"], ["defense", "防御重心"], ["axis", "可能进攻轴线"], ["core", "核心制空区"]] : [["friendly", "己方"], ["contact", "接触"], ["selected", "方案选中"], ["area", "拟定区域"]];
     for (const [kind, label] of legendItems) {
       const item = element("span", "", label);
       item.prepend(element("i", kind));
       legend.append(item);
     }
     mapSection.append(legend);
-    if (analysis) mapSection.append(element("p", "review-muted", "地图只绘制回答中提供的有效位置；箭头表示模型推测方向，不是已确认航迹。"));
+    if (analysis || plainText) mapSection.append(element("p", "review-muted", shapes.length
+      ? "地图只绘制回答中明确给出的有效位置；箭头表示推测方向，不是已确认航迹。"
+      : "回答中暂无可绘制的候选区域或轴线；地图仅显示快照中已有的己方单元与已探测目标。"));
 
     const summary = section("方案要点", "review-summary-section");
     const decision = data.decision && typeof data.decision === "object" ? data.decision : {};
@@ -409,8 +412,11 @@ const DPOReview = (() => {
       summary.append(list);
     } else summary.append(element("p", "review-muted", "候选回答没有可解析的任务分配。"));
 
-    const layout = element("div", analysis ? "review-layout review-analysis-layout" : "review-layout");
-    layout.append(mapSection, analysis ? analysisSummary(analysis) : summary);
+    const layout = element("div", analysis || plainText ? "review-layout review-analysis-layout" : "review-layout");
+    layout.append(mapSection);
+    if (analysis) layout.append(analysisSummary(analysis));
+    else if (plainText) layout.append(element("p", "review-muted", "完整文字分析已显示在上方。只有回答明确写出的有效位置才会进入地图预览。"));
+    else layout.append(summary);
     container.append(layout);
     if (warnings.length) {
       const warningSection = section(`需要核对 · ${warnings.length}`, "review-warning-section");
@@ -430,12 +436,15 @@ const DPOReview = (() => {
     label.append(input);
     const button = element("button", "button secondary review-open-mozi", "在墨子地图查看");
     button.type = "button";
-    button.disabled = !markers.length && !shapes.length;
-    button.title = button.disabled ? "当前没有可绘制的位置" : "在墨子前端叠加当前候选方案";
+    const analysisMarkers = markers.some(marker => marker?.side === "analysis" || marker?.category === "defense_focus");
+    button.disabled = plainText ? !shapes.length && !analysisMarkers : !markers.length && !shapes.length;
+    button.title = button.disabled ? "当前回答没有可绘制的候选位置" : "在墨子前端叠加当前候选位置";
     const clearButton = element("button", "button subtle review-clear-mozi", "清除墨子预览");
     clearButton.type = "button";
     toolbar.append(label, button, clearButton);
-    const status = element("p", "review-mozi-status", "通过此按钮打开墨子前端，加载想定后可在原地图上查看候选方案。");
+    const status = element("p", "review-mozi-status", button.disabled
+      ? "本回答没有明确的可绘制位置；请根据上方原文和快照评价。"
+      : "通过此按钮打开墨子前端，加载想定后可在原地图上查看候选位置。");
     status.setAttribute("role", "status");
     input.addEventListener("change", () => {
       try { saveUrl(input.value); setStatus(status, "墨子前端地址已保存。", "success"); }
@@ -449,13 +458,13 @@ const DPOReview = (() => {
     container.append(toolbar, status);
   }
 
-  function mountPanel(card, { caseId, candidate, fetchPreview, analysis = false, expanded = false, onOpenChange }) {
+  function mountPanel(card, { caseId, candidate, fetchPreview, analysis = false, textAnalysis = false, expanded = false, onOpenChange }) {
     const details = element("details", "review-panel");
-    const summary = element("summary", "review-panel-toggle", analysis ? "态势分析 · 文字与地图" : "可视化检查");
-    const count = element("span", "review-panel-count", analysis ? "读取结构化分析" : "展开后读取区域与分配");
+    const summary = element("summary", "review-panel-toggle", textAnalysis ? "地图核对" : analysis ? "态势分析 · 文字与地图" : "可视化检查");
+    const count = element("span", "review-panel-count", textAnalysis ? "只绘制明确位置" : analysis ? "读取结构化分析" : "展开后读取区域与分配");
     summary.append(count);
     const content = element("div", "review-panel-content");
-    content.append(element("p", "review-muted", "展开后读取候选方案和对应态势。"));
+    content.append(element("p", "review-muted", textAnalysis ? "展开后核对回答中明确给出的位置。" : "展开后读取候选方案和对应态势。"));
     details.append(summary, content);
     card.append(details);
     let loading = null;
@@ -464,11 +473,11 @@ const DPOReview = (() => {
       if (onOpenChange) onOpenChange(details.open);
       if (!details.open || loading) return;
       if (cache.has(key)) {
-        renderPreview(content, cache.get(key), candidate.id);
+        renderPreview(content, cache.get(key), candidate.id, textAnalysis);
         count.textContent = "已读取";
         return;
       }
-      content.replaceChildren(element("p", "review-muted", "正在读取方案位置与任务分配…"));
+      content.replaceChildren(element("p", "review-muted", textAnalysis ? "正在读取地图位置…" : "正在读取方案位置与任务分配…"));
       loading = Promise.resolve().then(() => fetchPreview(
         `/api/cases/${encodeURIComponent(caseId)}/preview/${encodeURIComponent(candidate.id)}`
       ));
@@ -477,8 +486,10 @@ const DPOReview = (() => {
         cache.set(key, preview);
         if (cache.size > 100) cache.delete(cache.keys().next().value);
         if (details.isConnected) {
-          renderPreview(content, preview, candidate.id);
-          count.textContent = preview.analysis ? "态势分析已读取" : `${Array.isArray(preview.shapes) ? preview.shapes.length : 0} 区域 · ${Array.isArray(preview.assignments) ? preview.assignments.length : 0} 任务`;
+          renderPreview(content, preview, candidate.id, textAnalysis);
+          const candidatePositions = (Array.isArray(preview.shapes) ? preview.shapes.length : 0) +
+            (Array.isArray(preview.markers) ? preview.markers.filter(marker => marker?.side === "analysis" || marker?.category === "defense_focus").length : 0);
+          count.textContent = textAnalysis ? `${candidatePositions} 处候选位置` : preview.analysis ? "态势分析已读取" : `${Array.isArray(preview.shapes) ? preview.shapes.length : 0} 区域 · ${Array.isArray(preview.assignments) ? preview.assignments.length : 0} 任务`;
         }
       } catch (error) {
         if (details.isConnected) content.replaceChildren(element("p", "review-error", `${error.message}；收起后重新展开可重试。`));

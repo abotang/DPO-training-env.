@@ -312,6 +312,7 @@ function candidateQueueRow(item, caseId, currentId, reviewed = false) {
 
 function renderCandidateFlow(container, detail, analysis = false) {
   const caseId = detail.case.id;
+  const textAnalysis = analysis && isTextAnalysisCase(detail);
   const { flow, ordered, pending, reviewed, current } = reconcileCandidateFlow(detail);
   container.classList.add("candidate-flow");
   let shell = container._candidateFlowShell;
@@ -358,9 +359,9 @@ function renderCandidateFlow(container, detail, analysis = false) {
   shell.historyList.replaceChildren(...reviewed.map(item => candidateQueueRow(item, caseId, flow.activeId, true)));
   const oldCard = shell.stage.firstElementChild;
   if (current) {
-    const signature = JSON.stringify([current.candidate.content, current.candidate.label, current.candidate.note, current.candidate.model, current.candidate.source]);
+    const signature = JSON.stringify([current.candidate.content, current.candidate.label, current.candidate.note, current.candidate.model, current.candidate.source, textAnalysis]);
     if (oldCard?.dataset.candidateId !== current.candidate.id || oldCard?.dataset.caseId !== caseId || oldCard._candidateSignature !== signature) {
-      const card = renderCandidate(current.candidate, current.index, caseId, analysis);
+      const card = renderCandidate(current.candidate, current.index, caseId, analysis, textAnalysis);
       card._candidateSignature = signature;
       shell.stage.replaceChildren(card);
     }
@@ -380,7 +381,7 @@ function renderCandidateFlow(container, detail, analysis = false) {
   }
 }
 
-function renderCandidate(candidate, index, caseId = state.activeId, analysis = isAnalysisCase(state.detail)) {
+function renderCandidate(candidate, index, caseId = state.activeId, analysis = isAnalysisCase(state.detail), textAnalysis = isTextAnalysisCase(state.detail)) {
   const flow = candidateFlowFor(caseId);
   const card = node("article", `candidate-card label-${candidate.label || "pending"}`);
   card.dataset.candidateId = candidate.id;
@@ -400,15 +401,19 @@ function renderCandidate(candidate, index, caseId = state.activeId, analysis = i
   remove.setAttribute("aria-label", `删除回答 ${index + 1}`);
   header.append(remove);
   card.append(header);
-  if (analysis) {
+  if (analysis && !textAnalysis) {
     const raw = node("details", "analysis-raw-result");
     raw.append(node("summary", "", "模型原始回答"), node("pre", "candidate-content", candidate.content));
     raw.open = flow.rawOpen.get(candidate.id) || false;
     raw.addEventListener("toggle", () => { flow.rawOpen.set(candidate.id, raw.open); });
     card.append(raw);
+  } else if (textAnalysis) {
+    const answer = node("section", "analysis-text-answer");
+    answer.append(node("h4", "", "态势分析正文"), node("pre", "candidate-content", candidate.content));
+    card.append(answer);
   } else card.append(node("pre", "candidate-content", candidate.content));
-  DPOReview.mountPanel(card, { caseId, candidate, fetchPreview: api, analysis,
-    expanded: flow.previewOpen.has(candidate.id) ? flow.previewOpen.get(candidate.id) : analysis,
+  DPOReview.mountPanel(card, { caseId, candidate, fetchPreview: api, analysis, textAnalysis,
+    expanded: flow.previewOpen.has(candidate.id) ? flow.previewOpen.get(candidate.id) : analysis && !textAnalysis,
     onOpenChange: open => flow.previewOpen.set(candidate.id, open) });
   const footer = node("div", "candidate-footer");
   const actions = node("div", "label-actions");
@@ -839,6 +844,11 @@ function updateSnapshotCreateButton() {
 
 function isAnalysisCase(detail) {
   return Boolean(detail?.case?.tags?.includes("角色:situation_analysis"));
+}
+
+function isTextAnalysisCase(detail) {
+  return isAnalysisCase(detail) && (detail.context?.analysis_output_format === "text" ||
+    detail.case.tags?.includes("输出格式:纯文本"));
 }
 
 function renderAnalysisResults() {

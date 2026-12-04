@@ -242,9 +242,10 @@ class GenerationManager:
         case = detail["case"]
         provider = _configuration(self.store.get_provider(provider_id, include_secret=True))
         prompt, system_prompt = case["prompt"], case.get("system_prompt", "")
-        analysis_output = (detail.get("context") or {}).get("template_id") == "situation_analysis_initial"
-        json_output = analysis_output or any(isinstance(tag, str) and tag.startswith("角色:")
-                          for tag in case.get("tags", []))
+        analysis_format = (detail.get("context") or {}).get("analysis_output_format")
+        legacy_analysis_json = analysis_format == "json"
+        json_output = legacy_analysis_json or (analysis_format != "text" and any(
+            isinstance(tag, str) and tag.startswith("角色:") for tag in case.get("tags", [])))
         with self._lock:
             if self._closed:
                 raise ValueError("平台正在关闭，不能开始新的采集任务。")
@@ -263,7 +264,7 @@ class GenerationManager:
                 "created_at": _now(), "updated_at": _now(),
             }
         thread = threading.Thread(
-            target=self._run, args=(job_id, provider, prompt, system_prompt, json_output, analysis_output),
+            target=self._run, args=(job_id, provider, prompt, system_prompt, json_output, analysis_format),
             name=f"dpo-generate-{job_id[:8]}", daemon=True,
         )
         try:
@@ -297,7 +298,7 @@ class GenerationManager:
             return copy.deepcopy(self._jobs[job_id])
 
     def _run(self, job_id: str, provider: dict[str, Any], prompt: str,
-             system_prompt: str, json_output: bool, analysis_output: bool = False):
+             system_prompt: str, json_output: bool, analysis_format: str | None = None):
         with self._lock:
             job = self._jobs[job_id]
             job["status"] = "running"
@@ -313,7 +314,7 @@ class GenerationManager:
             error = None
             try:
                 result = generate_response(provider, prompt, system_prompt, json_output=json_output)
-                if analysis_output:
+                if analysis_format == "json":
                     try:
                         validate_analysis_json(result["content"], prompt)
                     except AnalysisError as exc:
@@ -323,6 +324,8 @@ class GenerationManager:
                         result["metadata"]["analysis_validation_error"] = str(exc)
                     else:
                         result["metadata"]["analysis_schema_valid"] = True
+                if analysis_format in ("json", "text"):
+                    result["metadata"]["analysis_output_format"] = analysis_format
                 result["metadata"]["job_id"] = job_id
                 result["metadata"]["sample_index"] = index + 1
                 self.store.add_candidate(case_id, {

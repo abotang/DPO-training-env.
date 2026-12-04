@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 
 
 MAX_RESPONSE_BYTES = 256 * 1024
@@ -197,6 +198,95 @@ def _shape_area(area, name, identifier, shapes, warn):
     if existing:
         return "pattern", f"复用既有区域 {existing}；需核对当前区域位置", "existing_area_guid"
     return "missing", "未找到可绘制的区域坐标", ""
+
+
+_TEXT_HEADINGS = {
+    "【整体态势】": "overall",
+    "【己方防御重心】": "defense",
+    "【敌方可能进攻轴线】": "axis",
+    "【核心制空区】": "core",
+}
+_TEXT_POSITION = re.compile(
+    r"^(北纬|南纬)\s*(\d{1,2}(?:\.\d+)?)\s*(?:度|°)\s*[,，]\s*"
+    r"(东经|西经)\s*(\d{1,3}(?:\.\d+)?)\s*(?:度|°)$"
+)
+_TEXT_RADIUS = re.compile(r"^(\d+(?:\.\d+)?)\s*千米$")
+
+
+def _text_sections(content):
+    sections = {key: [] for key in _TEXT_HEADINGS.values()}
+    current = None
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if line in _TEXT_HEADINGS:
+            current = _TEXT_HEADINGS[line]
+        elif current and line:
+            sections[current].append(line[:1000])
+    return sections
+
+
+def _text_field(lines, key):
+    values = [line.split("：", 1)[1].strip() for line in lines
+              if line.startswith(key + "：")]
+    return values[0] if len(values) == 1 else None
+
+
+def _text_position(value):
+    match = _TEXT_POSITION.fullmatch(value or "")
+    if not match:
+        return None
+    lat = _number(match.group(2), 0, 90)
+    lon = _number(match.group(4), 0, 180)
+    if lat is None or lon is None:
+        return None
+    return {"lat": -lat if match.group(1) == "南纬" else lat,
+            "lon": -lon if match.group(3) == "西经" else lon}
+
+
+def _text_radius(value):
+    match = _TEXT_RADIUS.fullmatch(value or "")
+    return _number(match.group(1), 0.001, 10000) if match else None
+
+
+def build_analysis_text_map(candidate_content: str, situation: dict) -> dict:
+    """Preview only explicitly labeled Chinese coordinates in a text analysis."""
+    markers, _units, _contacts = _context(situation)
+    result = {"analysis_output_format": "text", "valid_json": False, "error": "",
+              "decision": {}, "analysis": {}, "markers": markers, "shapes": [],
+              "assignments": [], "warnings": []}
+    if not isinstance(candidate_content, str) or len(candidate_content.encode("utf-8", errors="replace")) > MAX_RESPONSE_BYTES:
+        result["warnings"].append("回答过长或不是文本，未解析候选区域。")
+        return result
+    sections = _text_sections(candidate_content)
+    defense = sections["defense"]
+    focus = _text_position(_text_field(defense, "中心"))
+    focus_radius = _text_radius(_text_field(defense, "半径"))
+    if focus and focus_radius is not None:
+        result["shapes"].append({"id": "defense_focus", "name": "己方防御重心",
+            "kind": "circle", "center": focus, "radius_km": focus_radius,
+            "style": "proposed", "category": "defense_focus"})
+    elif focus and len(markers) < MAX_MARKERS:
+        markers.append({"id": "defense_focus", "name": "己方防御重心", "kind": "analysis",
+                        "lat": focus["lat"], "lon": focus["lon"], "side": "analysis",
+                        "selected": True, "role": "defense_focus", "category": "defense_focus"})
+    axis = sections["axis"]
+    start = _text_position(_text_field(axis, "起点"))
+    end = _text_position(_text_field(axis, "终点"))
+    if start and end:
+        result["shapes"].append({"id": "enemy_axis", "name": "敌方可能进攻轴线",
+            "kind": "line", "points": [start, end], "style": "axis", "category": "attack_axis"})
+    elif start or end:
+        result["warnings"].append("敌方可能进攻轴线只有一个有效端点，未绘制。")
+    core = sections["core"]
+    center = _text_position(_text_field(core, "中心"))
+    radius = _text_radius(_text_field(core, "半径"))
+    if center and radius is not None:
+        result["shapes"].append({"id": "core_airspace", "name": "候选核心空域",
+            "kind": "circle", "center": center, "radius_km": radius,
+            "style": "proposed", "category": "core_airspace"})
+    else:
+        result["warnings"].append("核心制空区未给出明确、有效的中心和半径，未绘制候选区域。")
+    return result
 
 
 def build_review_map(candidate_content: str, situation: dict) -> dict:

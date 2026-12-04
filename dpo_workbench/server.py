@@ -15,7 +15,7 @@ from .providers import ActiveGenerationError, GenerationManager
 from .store import NotFound, ValidationError
 from .scenario_store import ScenarioStore as Store
 from .middleware import capture_situation, capture_initial_situation
-from .review_map import build_review_map
+from .review_map import build_analysis_text_map, build_review_map
 from .demo_trace import scan_demo_trace
 from .demo_bridge import build_demo_joint_input
 from .analysis_agent import AnalysisError, validate_analysis_json
@@ -171,8 +171,11 @@ class Handler(BaseHTTPRequestHandler):
                                 situation = prompt
                     except ValueError:
                         pass
-                preview = build_review_map(candidate["content"], situation)
-                if (detail.get("context") or {}).get("template_id") == "situation_analysis_initial":
+                analysis_format = (detail.get("context") or {}).get("analysis_output_format")
+                preview = (build_analysis_text_map(candidate["content"], situation)
+                           if analysis_format == "text" else
+                           build_review_map(candidate["content"], situation))
+                if analysis_format == "json":
                     try:
                         validate_analysis_json(candidate["content"], detail["case"]["prompt"])
                     except AnalysisError as exc:
@@ -180,6 +183,7 @@ class Handler(BaseHTTPRequestHandler):
                         preview["warnings"].insert(0, str(exc))
                     else:
                         preview["schema_valid"] = True
+                    preview["analysis_output_format"] = "json"
                 return self._send(preview)
             match = re.fullmatch(r"/api/snapshots/([A-Za-z0-9_-]+)", path)
             if match:
