@@ -1,0 +1,19 @@
+# Local data, credentials and generated artifacts must stay on the machine.
+runs/
+data/
+__pycache__/
+*.py[cod]
+*.sqlite*
+*.db
+*.db-*
+*.local.json
+*.key.local
+.env
+.env.*
+*.pem
+*.pfx
+*.log
+.venv/
+venv/
+.pytest_cache/
+exports/
