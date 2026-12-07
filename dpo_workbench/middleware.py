@@ -250,6 +250,20 @@ def _same_time(left: str, right: str) -> bool:
     return left == right
 
 
+def is_initial_situation(capture: dict[str, Any]) -> bool:
+    """Advisory check for a live preview; saving still uses the strict gate."""
+    state = capture.get("situation", {})
+    if not isinstance(state, dict) or not _text(state.get("ScenarioName")) or not state.get("side"):
+        return False
+    run_state = state.get("ScenarioSimStartOrStop")
+    if run_state is not False and not (type(run_state) is int and run_state == 0):
+        return False
+    start = capture.get("start_time", "")
+    return bool(start and _same_time(capture.get("time_before", ""), start)
+                and _same_time(capture.get("time_after", ""), start)
+                and ("CurrentTime" not in state or _same_time(_text(state["CurrentTime"]), start)))
+
+
 def capture_initial_situation(config: dict[str, Any]) -> dict[str, Any]:
     """Capture only a loaded, stopped scenario still at its original start time.
 

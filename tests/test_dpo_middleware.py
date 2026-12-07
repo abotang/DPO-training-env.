@@ -236,6 +236,11 @@ class MiddlewareTests(unittest.TestCase):
         self.assertEqual(result["source"], "middleware.initial")
         self.assertEqual(result["time_source"], "rest.after.CurrentTime")
         self.assertEqual(result["scenario_time"], START)
+        self.assertTrue(middleware.is_initial_situation(result))
+        later = dict(result, scenario_time=BEFORE, time_before=BEFORE, time_after=BEFORE)
+        self.assertFalse(middleware.is_initial_situation(later))
+        running = dict(result, situation=dict(result["situation"], ScenarioSimStartOrStop=1))
+        self.assertFalse(middleware.is_initial_situation(running))
 
     def test_initial_capture_accepts_equivalent_iso_or_equal_opaque_times(self):
         iso_start = "2026-12-04T09:00:00+00:00"

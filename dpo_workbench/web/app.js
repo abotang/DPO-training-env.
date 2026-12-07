@@ -6,7 +6,7 @@ const state = {
   token: "", cases: [], providers: [], stats: {}, activeId: null, requestedId: null, detail: null,
   filter: "all", query: "", notes: new Map(), jobs: new Map(), selectionVersion: 0,
   exportPreview: null, exportPreviewVersion: 0, bootstrapVersion: 0, pendingCandidates: new Set(), pendingPairCases: new Set(),
-  view: "capture", snapshots: [], templates: [], middleware: null, snapshot: null,
+  view: "capture", snapshots: [], templates: [], middleware: null, snapshot: null, live: null,
   snapshotRequestedId: null, snapshotVersion: 0, creatingSnapshotCase: false,
   capturing: false, initialAnalyzing: false, importingDemo: false,
   monitoring: false, monitorVersion: 0,
@@ -809,11 +809,14 @@ function applyPhaseTemplate() {
 function updateCaptureActionButtons() {
   const pending = state.capturing || state.initialAnalyzing || state.importingDemo;
   $("#capture-now").disabled = pending;
+  $("#save-live-snapshot").disabled = pending || !state.live;
   $("#import-demo-trace").disabled = pending;
   const configured = Boolean(state.providers.length && $("#initial-provider").value);
   const prompted = Boolean($("#snapshot-case-form").elements.instruction.value.trim());
   $("#initial-analyze").disabled = pending || !configured || !prompted;
-  $("#initial-analysis-hint").textContent = !configured ? "尚未配置分析模型，请先在右上角“模型配置”中添加阿里云接口。" : !prompted ? "态势分析提示词不能为空。" : "一键分析先校验未推演初始态势，再创建独立态势分析样本；校验失败不会请求模型。";
+  $("#initial-analysis-hint").textContent = !configured ? "尚未配置分析模型，请先在右上角“模型配置”中添加阿里云接口。" : !prompted ? "态势分析提示词不能为空。" : $("#initial-only").checked
+    ? "一键分析先校验未推演初始态势，再创建独立态势分析样本；校验失败不会请求模型。"
+    : "一键分析会采集当前阶段态势并冻结为新快照，再请求模型。";
   updateSnapshotCreateButton();
 }
 
@@ -914,6 +917,26 @@ function renderSnapshot() {
   $("#snapshot-json-size").textContent = `${json.length.toLocaleString("zh-CN")} 字符`;
 }
 
+function renderLive() {
+  const live = state.live?.live;
+  $("#live-detail").classList.toggle("hidden", !live);
+  $("#live-empty").classList.toggle("hidden", Boolean(live));
+  $("#live-badge").textContent = live ? (state.live.initial_ready ? "未推演初始态势" : "当前阶段预览") : "等待数据";
+  if (live) {
+    const visibleSide = live.situation?.side?.[0] || {};
+    $("#live-meta").replaceChildren(
+      contextCell("当前想定", live.scenario_name || "未命名想定"),
+      contextCell("当前游戏时间", timeText(live.scenario_time), "time-main"),
+      contextCell("己方单元", String(visibleSide.activeUnits?.length ?? 0)),
+      contextCell("已探测目标", String(visibleSide.contacts?.length ?? 0)),
+    );
+    const json = JSON.stringify(live.situation, null, 2);
+    $("#live-json").textContent = json;
+    $("#live-json-size").textContent = `${json.length.toLocaleString("zh-CN")} 字符`;
+  }
+  updateCaptureActionButtons();
+}
+
 function clearAnalysisForSnapshot(snapshotId) {
   if (!state.analysisDetail || state.analysisDetail.context?.snapshot_id === snapshotId) return;
   ++state.analysisVersion;
@@ -966,23 +989,38 @@ async function monitorInitialSituation() {
   const monitorVersion = state.monitorVersion;
   const snapshotVersion = state.snapshotVersion;
   state.monitoring = true;
-  monitorStatus("正在检查墨子当前初始态势…");
+  monitorStatus("正在读取墨子当前态势…");
   try {
-    const data = await api("/api/middleware/capture", {
-      method: "POST", body: { initial_only: true },
-    });
+    const data = await api("/api/middleware/live");
     if (monitorVersion !== state.monitorVersion || !$("#auto-monitor").checked) return;
-    const snapshot = data.snapshot;
-    if (snapshot.id !== state.snapshot?.id && snapshotVersion === state.snapshotVersion) {
-      await refreshBootstrap();
-      if (monitorVersion !== state.monitorVersion || snapshotVersion !== state.snapshotVersion) return;
-      acceptSnapshot(snapshot);
-      toast(`已自动采集当前初始态势：${snapshot.scenario_name || "未命名想定"}。`);
+    state.live = data;
+    renderLive();
+    const live = data.live;
+    if (data.initial_ready && !state.capturing && !state.initialAnalyzing) {
+      let captured;
+      try {
+        captured = await api("/api/middleware/capture", {
+          method: "POST", body: { initial_only: true },
+        });
+      } catch (error) {
+        monitorStatus(`当前墨子：${live.scenario_name || "未命名想定"} · ${timeText(live.scenario_time)}；初始快照暂未保存：${error.message}`);
+        return;
+      }
+      if (monitorVersion !== state.monitorVersion || !$("#auto-monitor").checked) return;
+      const snapshot = captured.snapshot;
+      if (snapshot.id !== state.snapshot?.id && snapshotVersion === state.snapshotVersion) {
+        await refreshBootstrap();
+        if (monitorVersion !== state.monitorVersion || snapshotVersion !== state.snapshotVersion) return;
+        acceptSnapshot(snapshot);
+        toast(`已自动采集当前初始态势：${snapshot.scenario_name || "未命名想定"}。`);
+      }
     }
-    monitorStatus(`当前墨子：${snapshot.scenario_name || "未命名想定"} · ${timeText(snapshot.scenario_time)}；初始态势已同步。`);
+    monitorStatus(`当前墨子：${live.scenario_name || "未命名想定"} · ${timeText(live.scenario_time)}；${data.initial_ready ? "初始态势已同步" : "推演态势实时预览中，可保存当前阶段快照"}。`);
   } catch (error) {
     if (monitorVersion !== state.monitorVersion || !$("#auto-monitor").checked) return;
-    monitorStatus(`等待可采集的初始态势：${error.message}`, /连接|超时|WebSocket|接口/.test(error.message));
+    state.live = null;
+    renderLive();
+    monitorStatus(`实时态势暂不可用：${error.message}`, true);
   } finally {
     state.monitoring = false;
   }
@@ -1003,9 +1041,13 @@ function setMonitoring(enabled) {
   clearTimeout(monitorTimer);
   renderCaptureControls();
   if (enabled) {
-    monitorStatus("正在连接中间件，检测当前想定…");
+    monitorStatus("正在连接中间件，读取当前想定…");
     monitorInitialSituation().finally(queueNextMonitor);
-  } else monitorStatus("自动跟随已暂停；可查看历史快照，勾选后重新检测当前想定。");
+  } else {
+    state.live = null;
+    renderLive();
+    monitorStatus("实时读取已暂停；勾选后重新查看墨子当前态势。");
+  }
 }
 
 function renderTemplateList() {
@@ -1096,6 +1138,25 @@ function bindCaptureEvents() {
       throw error;
     } finally { state.capturing = false; }
   }).finally(updateCaptureActionButtons));
+  $("#save-live-snapshot").addEventListener("click", event => busy(event.currentTarget, async () => {
+    state.capturing = true;
+    updateCaptureActionButtons();
+    const version = state.snapshotVersion;
+    const status = $("#capture-status");
+    status.classList.remove("hidden", "failed");
+    status.textContent = "正在重新读取并保存此刻的游戏态势…";
+    try {
+      const data = await api("/api/middleware/capture", { method: "POST", body: { initial_only: false } });
+      await refreshBootstrap();
+      if (version === state.snapshotVersion) acceptSnapshot(data.snapshot);
+      status.textContent = `当前阶段快照已保存：${data.snapshot.scenario_name} · ${timeText(data.snapshot.scenario_time)}。右侧可按此快照生成分析样本。`;
+      toast("当前阶段态势已保存为快照。");
+    } catch (error) {
+      status.classList.add("failed");
+      status.textContent = error.message;
+      throw error;
+    } finally { state.capturing = false; }
+  }).finally(updateCaptureActionButtons));
   $("#import-demo-trace").addEventListener("click", event => busy(event.currentTarget, async () => {
     state.importingDemo = true;
     updateCaptureActionButtons();
@@ -1126,6 +1187,8 @@ function bindCaptureEvents() {
   $("#initial-only").addEventListener("change", event => {
     const button = $("#capture-now");
     button.replaceChildren(icon("plus"), document.createTextNode(event.target.checked ? "采集未推演初始态势" : "采集当前阶段态势"));
+    $("#initial-analyze").replaceChildren(icon("spark"), document.createTextNode(event.target.checked ? "一键采集初始态势并分析" : "一键采集当前态势并分析"));
+    updateCaptureActionButtons();
   });
   $("#initial-provider").addEventListener("change", event => { $("#analysis-provider").value = event.target.value; updateCaptureActionButtons(); });
   $("#snapshot-case-form").elements.instruction.addEventListener("input", () => { updateCaptureActionButtons(); updateSnapshotCreateButton(); });
@@ -1136,21 +1199,22 @@ function bindCaptureEvents() {
     const providerId = $("#initial-provider").value;
     const count = Number($("#initial-count").value);
     const generalizationGroup = $("#generalization-group").value.trim();
-    const captureBody = { initial_only: true };
+    const initialOnly = $("#initial-only").checked;
+    const captureBody = { initial_only: initialOnly };
     if (generalizationGroup) captureBody.generalization_group = generalizationGroup;
     busy(event.currentTarget, async () => {
       state.initialAnalyzing = true;
       updateCaptureActionButtons();
       const status = $("#capture-status");
       status.classList.remove("hidden", "failed");
-      status.textContent = "第 1 / 3 步：校验并采集未开始推演的初始态势…";
+      status.textContent = initialOnly ? "第 1 / 3 步：校验并采集未开始推演的初始态势…" : "第 1 / 3 步：采集当前阶段态势…";
       let caseId = null;
       let savedSnapshotId = null;
       try {
         const captured = await api("/api/middleware/capture", { method: "POST", body: captureBody });
         acceptSnapshot(captured.snapshot);
         savedSnapshotId = captured.snapshot.id;
-        status.textContent = "第 2 / 3 步：初始态势已校验，正在创建独立态势分析样本…";
+        status.textContent = initialOnly ? "第 2 / 3 步：初始态势已校验，正在创建独立态势分析样本…" : "第 2 / 3 步：当前态势已保存，正在创建独立态势分析样本…";
         const detail = await api(`/api/snapshots/${encodeURIComponent(savedSnapshotId)}/analysis-case`, { method: "POST", body: caseBody });
         caseId = detail.case.id;
         state.analysisCaseId = caseId;
@@ -1163,7 +1227,7 @@ function bindCaptureEvents() {
         pollJob(job.job_id);
         await refreshBootstrap();
         await refreshAnalysisCase(caseId);
-        status.textContent = "初始态势已采集，独立态势分析已开始；结果将在右侧显示。";
+        status.textContent = "态势已采集，独立态势分析已开始；结果将在右侧显示。";
         toast("态势分析样本已创建，模型分析已开始。");
       } catch (error) {
         status.classList.add("failed");

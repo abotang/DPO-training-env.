@@ -77,6 +77,29 @@ class ScenarioHTTPTests(unittest.TestCase):
         self.assertEqual(result["snapshot"]["time_before"], captured["time_before"])
         self.assertEqual(result["snapshot"]["time_after"], captured["time_after"])
 
+    def test_live_preview_reads_current_stage_without_saving_or_exposing_red_tree(self):
+        current = {"situation": {"ScenarioName": "新想定", "ScenarioSimStartOrStop": 1,
+                   "side": [
+                       {"id": "blue", "name": "蓝方", "color": "#0000ff",
+                        "activeUnits": [{"id": "own-1"}],
+                        "contacts": [{"id": "seen-1", "SideColor": "#ff0000"}]},
+                       {"id": "red", "name": "红方", "color": "#ff0000",
+                        "activeUnits": [{"id": "hidden-red"}], "contacts": []},
+                   ]}, "scenario_name": "新想定", "scenario_time": "2026-12-07 09:05:00",
+                   "start_time": "2026-12-07 09:00:00", "time_before": "2026-12-07 09:05:00",
+                   "time_after": "2026-12-07 09:05:00", "source": "middleware"}
+        with patch("dpo_workbench.server.capture_situation", return_value=current) as capture:
+            status, preview = self.request("/api/middleware/live")
+        self.assertEqual(status, 200)
+        capture.assert_called_once()
+        self.assertFalse(preview["initial_ready"])
+        self.assertEqual(preview["live"]["scenario_time"], "2026-12-07 09:05:00")
+        self.assertEqual(len(preview["live"]["situation"]["side"]), 1)
+        self.assertEqual(preview["live"]["situation"]["side"][0]["contacts"][0]["id"], "seen-1")
+        self.assertNotIn("hidden-red", json.dumps(preview))
+        self.assertEqual(self.server.store.list_snapshots(), [])
+        self.assertEqual(self.server.store.stats()["cases"], 0)
+
     def test_initial_only_is_default_and_failed_gate_saves_nothing(self):
         with patch("dpo_workbench.server.capture_initial_situation", side_effect=ValueError("已开始推演，请重新加载想定")) as initial:
             with patch("dpo_workbench.server.capture_situation") as ordinary:

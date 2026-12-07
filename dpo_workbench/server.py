@@ -14,7 +14,8 @@ import webbrowser
 from .providers import ActiveGenerationError, GenerationManager
 from .store import NotFound, ValidationError
 from .scenario_store import ScenarioStore as Store
-from .middleware import capture_situation, capture_initial_situation
+from .middleware import capture_situation, capture_initial_situation, is_initial_situation
+from .visibility import sanitize_situation
 from .review_map import build_analysis_text_map, build_review_map
 from .demo_trace import scan_demo_trace
 from .demo_bridge import build_demo_joint_input
@@ -127,6 +128,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send({"templates": store.list_templates()})
             if path == "/api/middleware/config":
                 return self._send({"middleware": store.get_middleware_config()})
+            if path == "/api/middleware/live":
+                capture = capture_situation(store.get_middleware_config())
+                visible = sanitize_situation(capture["situation"])
+                return self._send({"live": {**capture, "situation": visible},
+                                   "initial_ready": is_initial_situation(capture)})
             if path == "/api/cases":
                 return self._send({"cases": store.list_cases(query.get("search", [""])[0], query.get("status", ["all"])[0])})
             if path == "/api/export/preview":

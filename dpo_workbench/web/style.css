@@ -86,3 +86,15 @@ button:focus-visible,a:focus-visible,summary:focus-visible{outline-color:#86eced
 .auto-monitor-row #monitor-status{min-width:0;overflow-wrap:anywhere}
 .auto-monitor-row #monitor-status.failed{color:#e4b2a2}
 @media(max-width:680px){.auto-monitor-row{align-items:flex-start;gap:6px}.auto-monitor-row #monitor-status{width:100%}}
+
+.live-situation-card{margin:0 0 15px;padding:17px 19px;border:1px solid #42817e;border-radius:10px;background:linear-gradient(115deg,#15383d,#172d44)}
+.live-situation-card .panel-heading{margin-bottom:12px;flex-wrap:wrap}
+.live-situation-card .panel-heading h3{display:flex;gap:10px;align-items:center;font-size:15px;color:#d7f4ef}
+.live-situation-card .panel-heading h3:before{content:"";width:3px;height:15px;background:#77dbd4}
+.live-situation-card .button{font-size:11px}
+.live-badge{padding:3px 7px;border:1px solid #4b8c8a;border-radius:5px;color:#9dd8d4;font-size:10px;font-weight:400}
+.live-situation-card .snapshot-meta{grid-template-columns:repeat(4,minmax(0,1fr));margin-bottom:12px}
+.live-situation-card .snapshot-meta .context-cell.wide{grid-column:auto}
+.live-situation-card .snapshot-raw pre{max-height:330px}
+@media(max-width:980px){.live-situation-card .snapshot-meta{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:680px){.live-situation-card{padding:14px}.live-situation-card .panel-heading .button{width:100%}}
