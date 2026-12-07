@@ -79,13 +79,24 @@ class RawVisibilityTests(unittest.TestCase):
         self.assertEqual([row["id"] for row in filter_raw_ws_situation(frame)["side"][0]["contacts"]],
                          ["red-by-color", "red-by-flag", "red-by-name"])
 
+    def test_missing_blue_contacts_means_no_observed_targets(self):
+        frame = {"side": [
+            {"id": "blue", "name": "蓝方", "color": "#0000ff", "activeUnits": [{"id": "own-1"}]},
+            {"id": "red", "name": "红方", "color": "#ff0000", "activeUnits": [{"id": "hidden-red"}],
+             "contacts": [{"id": "red-sees-blue", "SideColor": "#0000ff"}]},
+        ]}
+        visible = filter_raw_ws_situation(frame)
+        self.assertEqual(visible["side"][0]["contacts"], [])
+        self.assertEqual([row["id"] for row in visible["side"][0]["activeUnits"]], ["own-1"])
+        self.assertNotIn("hidden-red", str(visible))
+
     def test_ambiguous_side_or_missing_lists_raise(self):
         for frame in (
             {}, {"side": []},
             {"side": [{"id": "red", "name": "红方", "color": "#ff0000"}]},
             {"side": [{"id": "a", "name": "蓝方", "activeUnits": [], "contacts": []},
                       {"id": "b", "name": "蓝方", "activeUnits": [], "contacts": []}]},
-            {"side": [{"id": "a", "name": "蓝方", "activeUnits": []}]},
+            {"side": [{"id": "a", "name": "蓝方", "activeUnits": [], "contacts": {}}]},
             {"side": [{"id": "a", "name": "蓝方", "activeUnits": {}, "contacts": []}]},
         ):
             with self.subTest(frame=frame), self.assertRaises(VisibilityError):

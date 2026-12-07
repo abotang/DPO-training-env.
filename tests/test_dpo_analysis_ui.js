@@ -55,7 +55,7 @@ function element(key) {
 }
 const context = vm.createContext({
   document: { querySelector: element, querySelectorAll: () => [], createElement: tag => element(`created-${tag}-${Math.random()}`) },
-  Map, Set, console, setTimeout, originalPrompt, assert, element, elements,
+  Map, Set, console, setTimeout, clearTimeout, originalPrompt, assert, element, elements,
   confirm: () => true,
   DPOReview: { forgetCandidate() {} },
   FormData: class {
@@ -73,6 +73,7 @@ vm.runInContext(source, context);
     renderAnalysisResults = () => {};
     renderAnalysisStatus = () => {};
     refreshAnalysisCase = async () => {};
+    const originalAcceptSnapshot = acceptSnapshot;
     acceptSnapshot = snapshot => { state.snapshot = snapshot; state.snapshotRequestedId = snapshot.id; };
     pollJob = () => {};
     const originalSelectCase = selectCase;
@@ -248,6 +249,33 @@ vm.runInContext(source, context);
     assert.equal(state.analysisCaseId, 'analysis-new', 'background refresh of an older sidebar case must not replace the new right-hand analysis');
     await originalSelectCase('analysis-old');
     assert.equal(state.analysisCaseId, 'analysis-old', 'explicit user selection may load that analysis into the right-hand result area');
+
+    acceptSnapshot = originalAcceptSnapshot;
+    renderCaptureControls = () => {};
+    renderSnapshot = () => {};
+    renderAnalysisResults = () => {};
+    $('#auto-monitor').checked = true;
+    state.snapshot = {id:'old-snapshot',scenario_name:'wyp'};
+    state.snapshotRequestedId = 'old-snapshot';
+    state.snapshots = [state.snapshot];
+    state.analysisCaseId = 'old-analysis';
+    state.analysisDetail = {context:{snapshot_id:'old-snapshot'}};
+    state.snapshotVersion = 10;
+    state.monitorVersion = 1;
+    state.monitoring = false;
+    const nextSnapshot = {id:'new-snapshot',scenario_name:'new game',scenario_time:'2026-12-07 09:00:00'};
+    calls = [];
+    api = async (url, options) => { calls.push({url,body:options?.body}); return {snapshot:nextSnapshot}; };
+    await monitorInitialSituation();
+    assert.equal(calls[0].url, '/api/middleware/capture');
+    assert.equal(calls[0].body.initial_only, true);
+    assert.equal(state.snapshot.id, 'new-snapshot', 'monitor follows the newly loaded scenario');
+    assert.equal(state.analysisCaseId, null, 'old analysis result is not shown for the new snapshot');
+    assert.equal(state.analysisDetail, null);
+    await monitorInitialSituation();
+    assert.equal(state.snapshots.length, 2, 'repeated polls do not add a duplicate to the snapshot picker');
+    $('#snapshot-select').listeners.change({target:{value:'old-snapshot'}});
+    assert.equal($('#auto-monitor').checked, false, 'manually selecting history pauses automatic follow');
   })()`, context);
   console.log("DPO independent analysis UI tests passed");
 })().catch(error => { console.error(error); process.exitCode = 1; });

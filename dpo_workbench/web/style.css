@@ -81,3 +81,8 @@ button:focus-visible,a:focus-visible,summary:focus-visible{outline-color:#86eced
 .analysis-text-answer .candidate-content{min-height:0;max-height:58vh;padding:11px 16px 16px;color:#d2e9ee;font-size:12px;line-height:1.95;font-family:"Microsoft YaHei",system-ui,sans-serif}
 .candidate-flow-stage .analysis-text-answer .candidate-content{max-height:58vh}
 .analysis-text-answer+.review-panel .review-panel-toggle{color:#a9d4d8}
+
+.auto-monitor-row{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:0 1px 14px;padding:9px 12px;border:1px solid #355e68;border-radius:7px;background:#12313d;color:#9bc8ca;font-size:11px}
+.auto-monitor-row #monitor-status{min-width:0;overflow-wrap:anywhere}
+.auto-monitor-row #monitor-status.failed{color:#e4b2a2}
+@media(max-width:680px){.auto-monitor-row{align-items:flex-start;gap:6px}.auto-monitor-row #monitor-status{width:100%}}

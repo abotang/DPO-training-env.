@@ -9,10 +9,13 @@ const state = {
   view: "capture", snapshots: [], templates: [], middleware: null, snapshot: null,
   snapshotRequestedId: null, snapshotVersion: 0, creatingSnapshotCase: false,
   capturing: false, initialAnalyzing: false, importingDemo: false,
+  monitoring: false, monitorVersion: 0,
   analysisCaseId: null, analysisDetail: null, analysisVersion: 0,
   candidateFlows: new Map(),
 };
 const labels = { good: "好", bad: "差", neutral: "待定", pending: "待标注" };
+const MONITOR_INTERVAL_MS = 5000;
+let monitorTimer = null;
 const demoSample = {
   title: "游戏商店 NPC · 新手购买建议",
   system_prompt: "你是一款虚构冒险游戏中的商店 NPC。语气友好，建议应符合玩家当前金币和物品价格，不编造折扣。",
@@ -768,7 +771,9 @@ function renderCaptureControls() {
   for (const snapshot of state.snapshots) snapshotSelect.add(new Option(`${snapshot.scenario_time || "时间未知"} · ${snapshot.scenario_name || "未命名想定"}`, snapshot.id));
   if (state.snapshots.some(snapshot => snapshot.id === previousSnapshot)) snapshotSelect.value = previousSnapshot;
   $("#snapshot-count").textContent = state.snapshots.length;
-  $("#middleware-endpoint").textContent = state.middleware?.ws_url ? `${state.middleware.ws_url} · 待手动采集` : "请先设置中间件连接，或离线导入态势 JSON";
+  $("#middleware-endpoint").textContent = state.middleware?.ws_url
+    ? `${state.middleware.ws_url} · ${$("#auto-monitor").checked ? "自动监测中" : "已暂停自动跟随"}`
+    : "请先设置中间件连接，或离线导入态势 JSON";
   const templateSelect = $("#phase-template");
   const previousTemplate = templateSelect.value;
   templateSelect.replaceChildren(new Option("请选择阶段模板", ""));
@@ -909,10 +914,19 @@ function renderSnapshot() {
   $("#snapshot-json-size").textContent = `${json.length.toLocaleString("zh-CN")} 字符`;
 }
 
+function clearAnalysisForSnapshot(snapshotId) {
+  if (!state.analysisDetail || state.analysisDetail.context?.snapshot_id === snapshotId) return;
+  ++state.analysisVersion;
+  state.analysisCaseId = null;
+  state.analysisDetail = null;
+  renderAnalysisResults();
+}
+
 function acceptSnapshot(snapshot) {
   ++state.snapshotVersion;
   state.snapshotRequestedId = snapshot.id;
   state.snapshot = snapshot;
+  clearAnalysisForSnapshot(snapshot.id);
   if (!state.snapshots.some(item => item.id === snapshot.id)) state.snapshots.unshift(snapshot);
   renderCaptureControls();
   $("#snapshot-select").value = snapshot.id;
@@ -924,6 +938,7 @@ async function selectSnapshot(id) {
   const version = ++state.snapshotVersion;
   state.snapshotRequestedId = id;
   state.snapshot = null;
+  clearAnalysisForSnapshot(id);
   renderSnapshot();
   if (!id) { $("#snapshot-loading").classList.add("hidden"); return; }
   $("#snapshot-loading").classList.remove("hidden");
@@ -937,6 +952,60 @@ async function selectSnapshot(id) {
   } finally {
     if (version === state.snapshotVersion) $("#snapshot-loading").classList.add("hidden");
   }
+}
+
+function monitorStatus(message, failed = false) {
+  const target = $("#monitor-status");
+  target.textContent = message;
+  target.classList.toggle("failed", failed);
+}
+
+async function monitorInitialSituation() {
+  if (!$("#auto-monitor").checked || state.monitoring || state.capturing ||
+      state.initialAnalyzing || state.importingDemo) return;
+  const monitorVersion = state.monitorVersion;
+  const snapshotVersion = state.snapshotVersion;
+  state.monitoring = true;
+  monitorStatus("正在检查墨子当前初始态势…");
+  try {
+    const data = await api("/api/middleware/capture", {
+      method: "POST", body: { initial_only: true },
+    });
+    if (monitorVersion !== state.monitorVersion || !$("#auto-monitor").checked) return;
+    const snapshot = data.snapshot;
+    if (snapshot.id !== state.snapshot?.id && snapshotVersion === state.snapshotVersion) {
+      await refreshBootstrap();
+      if (monitorVersion !== state.monitorVersion || snapshotVersion !== state.snapshotVersion) return;
+      acceptSnapshot(snapshot);
+      toast(`已自动采集当前初始态势：${snapshot.scenario_name || "未命名想定"}。`);
+    }
+    monitorStatus(`当前墨子：${snapshot.scenario_name || "未命名想定"} · ${timeText(snapshot.scenario_time)}；初始态势已同步。`);
+  } catch (error) {
+    if (monitorVersion !== state.monitorVersion || !$("#auto-monitor").checked) return;
+    monitorStatus(`等待可采集的初始态势：${error.message}`, /连接|超时|WebSocket|接口/.test(error.message));
+  } finally {
+    state.monitoring = false;
+  }
+}
+
+function queueNextMonitor() {
+  clearTimeout(monitorTimer);
+  if (!$("#auto-monitor").checked) return;
+  monitorTimer = setTimeout(async () => {
+    await monitorInitialSituation();
+    queueNextMonitor();
+  }, MONITOR_INTERVAL_MS);
+}
+
+function setMonitoring(enabled) {
+  ++state.monitorVersion;
+  $("#auto-monitor").checked = enabled;
+  clearTimeout(monitorTimer);
+  renderCaptureControls();
+  if (enabled) {
+    monitorStatus("正在连接中间件，检测当前想定…");
+    monitorInitialSituation().finally(queueNextMonitor);
+  } else monitorStatus("自动跟随已暂停；可查看历史快照，勾选后重新检测当前想定。");
 }
 
 function renderTemplateList() {
@@ -981,6 +1050,7 @@ function autoFillSnapshotFields() {
 }
 
 function bindCaptureEvents() {
+  $("#auto-monitor").addEventListener("change", event => setMonitoring(event.currentTarget.checked));
   $("#open-capture").addEventListener("click", () => setView("capture"));
   $("#tab-capture").addEventListener("click", () => setView("capture"));
   $("#tab-annotate").addEventListener("click", () => setView("annotate"));
@@ -1105,7 +1175,10 @@ function bindCaptureEvents() {
       } finally { state.initialAnalyzing = false; }
     }).finally(updateCaptureActionButtons);
   });
-  $("#snapshot-select").addEventListener("change", event => selectSnapshot(event.target.value));
+  $("#snapshot-select").addEventListener("change", event => {
+    if ($("#auto-monitor").checked) setMonitoring(false);
+    selectSnapshot(event.target.value);
+  });
   $("#refresh-snapshots").addEventListener("click", event => busy(event.currentTarget, async () => { await refreshBootstrap(); toast("快照列表已刷新。"); }));
   $("#phase-template").addEventListener("change", applyPhaseTemplate);
   $("#apply-template").addEventListener("click", applyPhaseTemplate);
@@ -1532,6 +1605,7 @@ async function start() {
       await selectSnapshot(state.snapshots[0].id);
     }
     setView("capture");
+    setMonitoring($("#auto-monitor").checked);
   } catch (error) {
     const banner = $("#connection-error");
     banner.textContent = error.message;

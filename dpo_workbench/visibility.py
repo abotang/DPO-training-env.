@@ -140,7 +140,9 @@ def filter_raw_ws_situation(frame: Any) -> dict[str, Any]:
         raise VisibilityError("无法唯一确认蓝方及其 ID")
     blue = candidates[0]
     blue_id = blue["id"].strip("{}").lower()
-    if not isinstance(blue.get("activeUnits"), list) or not isinstance(blue.get("contacts"), list):
+    # Mozi omits blue.contacts entirely when there are no observed targets.
+    # An explicitly present non-list remains ambiguous and must be rejected.
+    if not isinstance(blue.get("activeUnits"), list) or not isinstance(blue.get("contacts", []), list):
         raise VisibilityError("蓝方单位或接触清单格式不明确")
     active = [item for raw in blue["activeUnits"]
               if (item := _unit(raw, blue_id)) is not None]
@@ -156,7 +158,7 @@ def filter_raw_ws_situation(frame: Any) -> dict[str, Any]:
     blue_ids = _unit_ids(active)
     for group in fight_tree:
         blue_ids.update(_unit_ids(group["FightTree"]))
-    contacts = [item for raw in blue["contacts"]
+    contacts = [item for raw in blue.get("contacts", [])
                 if (item := _red_contact(raw, blue_id, blue_ids)) is not None]
     visible_side = _scalar_fields(blue, _SIDE_FIELDS)
     visible_side["activeUnits"] = active
