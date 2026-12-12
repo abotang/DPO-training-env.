@@ -5,13 +5,13 @@ const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 const state = {
   token: "", cases: [], providers: [], stats: {}, activeId: null, requestedId: null, detail: null,
   filter: "all", query: "", notes: new Map(), jobs: new Map(), selectionVersion: 0,
-  exportPreview: null, exportPreviewVersion: 0, bootstrapVersion: 0, pendingCandidates: new Set(), pendingPairCases: new Set(),
+  exportPreview: null, exportPreviewVersion: 0, bootstrapVersion: 0, pendingCandidates: new Set(), pendingPairCases: new Map(),
   view: "capture", snapshots: [], templates: [], middleware: null, snapshot: null, live: null,
   snapshotRequestedId: null, snapshotVersion: 0, creatingSnapshotCase: false,
   capturing: false, initialAnalyzing: false, importingDemo: false,
   monitoring: false, monitorVersion: 0,
   analysisCaseId: null, analysisDetail: null, analysisVersion: 0,
-  candidateFlows: new Map(),
+  candidateFlows: new Map(), pairDrafts: new Map(),
 };
 const labels = { good: "好", bad: "差", neutral: "待定", pending: "待标注" };
 const MONITOR_INTERVAL_MS = 5000;
@@ -63,7 +63,7 @@ async function api(path, { method = "GET", body } = {}) {
   let data;
   try { data = await response.json(); }
   catch (_) { throw new Error(`服务返回了无法读取的结果（HTTP ${response.status}）。`); }
-  if (!response.ok) throw new Error(errorMessage(data, `请求失败（HTTP ${response.status}）`));
+  if (!response.ok) throw Object.assign(new Error(errorMessage(data, `请求失败（HTTP ${response.status}）`)), { status: response.status });
   return data;
 }
 
@@ -110,6 +110,7 @@ async function refreshBootstrap() {
   const data = await api("/api/bootstrap");
   if (version !== state.bootstrapVersion) return;
   state.token = data.csrf_token || state.token;
+  state.workflowVersion = data.preference_workflow || 1;
   state.cases = data.cases || [];
   state.providers = data.providers || [];
   state.stats = data.stats || {};
@@ -119,10 +120,30 @@ async function refreshBootstrap() {
   for (const key of ["cases", "candidates", "pending", "pairs"]) {
     $(`#stat-${key}`).textContent = Number(state.stats[key] || 0).toLocaleString("zh-CN");
   }
-  $("#connection-error").classList.add("hidden");
+  $("#connection-error").classList.toggle("hidden", state.workflowVersion >= 2);
+  if (state.workflowVersion < 2) $("#connection-error").textContent = "网页已经升级。请重启桌面 DPO 服务并重新打开平台，启用新版导入、标注与导出。";
   renderCaseList();
   renderProviderSelect();
   renderCaptureControls();
+}
+
+function caseStages(item) {
+  if (Array.isArray(item.stages)) return item.stages;
+  // An already running server may still supply the older case summaries.
+  const stages = Number(item.pending_count) ? ["pending"] : [];
+  if (item.pair_count) stages.push("ready");
+  else if (!stages.length) stages.push("incomplete");
+  return stages;
+}
+
+function stageLabel(stage, item) {
+  if (stage === "pending") return `待标注 ${item.pending_count} 份`;
+  if (stage === "pairing") return "待配对";
+  if (stage === "ready") return "可导出";
+  if (!item.candidate_count) return "待补充回答";
+  if (item.bad_count && !item.good_count) return "缺少优选回答";
+  if (item.good_count && !item.bad_count) return "缺少劣选回答";
+  return "待补充或复核";
 }
 
 function renderCaseList() {
@@ -130,8 +151,7 @@ function renderCaseList() {
   list.replaceChildren();
   const query = state.query.toLocaleLowerCase();
   const cases = state.cases.filter(item => {
-    if (state.filter === "pending" && !(Number(item.pending_count) > 0 || !Number(item.pair_count))) return false;
-    if (state.filter === "ready" && !Number(item.pair_count)) return false;
+    if (state.filter !== "all" && !caseStages(item).includes(state.filter)) return false;
     return !query || [item.title, item.prompt, item.system_prompt, item.context?.scenario_name, item.context?.scenario_time, item.context?.phase_name, ...(item.tags || [])].join(" ").toLocaleLowerCase().includes(query);
   });
   if (!cases.length) list.append(node("p", "sidebar-empty", state.cases.length ? "没有符合筛选条件的样本" : "创建第一个初始状态，开始积累数据。"));
@@ -148,6 +168,9 @@ function renderCaseList() {
     count.append(icon(item.pair_count ? "check" : "pair"), document.createTextNode(`${item.pair_count || 0} 对`));
     meta.append(count);
     button.append(meta);
+    const stages = node("span", "case-stages");
+    for (const stage of caseStages(item)) stages.append(node("span", `case-stage ${stage}`, stageLabel(stage, item)));
+    button.append(stages);
     if (item.context) {
       const context = node("span", "case-item-context");
       if (item.context.scenario_time) context.append(node("span", "", item.context.scenario_time));
@@ -161,7 +184,6 @@ function renderCaseList() {
 async function selectCase(id, { keepInputs = false } = {}) {
   const version = ++state.selectionVersion;
   state.requestedId = id;
-  const changed = state.activeId !== id;
   let detail;
   try { detail = await api(`/api/cases/${encodeURIComponent(id)}`); }
   catch (error) {
@@ -177,11 +199,6 @@ async function selectCase(id, { keepInputs = false } = {}) {
     renderAnalysisResults();
   }
   if (!keepInputs) state.view = "annotate";
-  if (changed || !keepInputs) {
-    $("#chosen-select").value = "";
-    $("#rejected-select").value = "";
-    $("#pair-note").value = "";
-  }
   try { localStorage.setItem("dpo-active-case", id); } catch (_) { /* Browser storage is optional. */ }
   renderCaseList();
   renderDetail();
@@ -450,27 +467,91 @@ function setCandidateBusy(id, value) {
   if (value) state.pendingCandidates.add(id);
   else state.pendingCandidates.delete(id);
   $$("[data-candidate-id]").filter(card => card.dataset.candidateId === id).forEach(card => {
-    $$("button, textarea", card).forEach(control => { control.disabled = value; });
+    $$("button, textarea", card).forEach(control => {
+      control.disabled = value || (control.matches("[data-delete-candidate]") && caseHasRunningJob(card.dataset.caseId));
+    });
   });
+  if (state.activeId && [$("#chosen-select").value, $("#rejected-select").value].includes(id)) updatePairButton();
+}
+
+function pairDraftFor(caseId) {
+  if (!state.pairDrafts.has(caseId)) state.pairDrafts.set(caseId, { chosen: "", rejected: "", notes: new Map() });
+  return state.pairDrafts.get(caseId);
+}
+
+function pairKey(chosen, rejected) {
+  return JSON.stringify([chosen, rejected]);
 }
 
 function updatePairSelects() {
   const candidates = state.detail?.candidates || [];
-  for (const [selector, label, placeholder] of [["#chosen-select", "good", "选择一份「好」回答"], ["#rejected-select", "bad", "选择一份「差」回答"]]) {
+  const draft = pairDraftFor(state.activeId);
+  for (const [selector, label, placeholder, previous] of [
+    ["#chosen-select", "good", "选择一份「好」回答", draft.chosen],
+    ["#rejected-select", "bad", "选择一份「差」回答", draft.rejected],
+  ]) {
     const select = $(selector);
-    const previous = select.value;
     select.replaceChildren(new Option(placeholder, ""));
     candidates.forEach((candidate, index) => {
       if (candidate.label === label) select.add(new Option(candidateName(candidate, index), candidate.id));
     });
-    if ([...select.options].some(option => option.value === previous)) select.value = previous;
-    else if (select.options.length === 2) select.selectedIndex = 1;
+    if (previous && [...select.options].some(option => option.value === previous)) select.value = previous;
+    else select.value = select.options.length === 2 ? select.options[1].value : "";
   }
   updatePairButton();
 }
 
 function updatePairButton() {
-  $("#save-pair").disabled = state.pendingPairCases.has(state.activeId) || !$("#chosen-select").value || !$("#rejected-select").value;
+  if (!state.activeId) return;
+  const draft = pairDraftFor(state.activeId);
+  draft.chosen = $("#chosen-select").value;
+  draft.rejected = $("#rejected-select").value;
+  const candidates = state.detail?.candidates || [];
+  const good = candidates.find(item => item.id === draft.chosen && item.label === "good");
+  const bad = candidates.find(item => item.id === draft.rejected && item.label === "bad");
+  const saved = (state.detail?.pairs || []).some(pair => pair.chosen_id === draft.chosen && pair.rejected_id === draft.rejected);
+  const note = $("#pair-note");
+  const key = pairKey(draft.chosen, draft.rejected);
+  const value = draft.notes.get(key) || "";
+  if (note.value !== value) note.value = value;
+  note.disabled = !good || !bad || saved || state.pendingPairCases.get(state.activeId) === key;
+  $("#save-pair").disabled = note.disabled || state.pendingPairCases.has(state.activeId)
+    || state.pendingCandidates.has(draft.chosen) || state.pendingCandidates.has(draft.rejected);
+  renderPairPreview(candidates, good, bad, saved);
+}
+
+function renderPairPreview(candidates, good, bad, saved) {
+  const preview = $("#pair-preview");
+  const previous = $("details", preview);
+  const entries = [good, bad].filter(Boolean).map(item => [item, candidateName(item, candidates.indexOf(item))]);
+  const signature = JSON.stringify([state.activeId, saved, entries.map(([item, name]) => [item.id, name, item.note]),
+    $("#chosen-select").options.length, $("#rejected-select").options.length]);
+  if (preview._comparisonSignature === signature) return;
+  preview._comparisonSignature = signature;
+  preview.replaceChildren();
+  if (!good || !bad) {
+    const missing = [];
+    if ($("#chosen-select").options.length === 1) missing.push("好");
+    if ($("#rejected-select").options.length === 1) missing.push("差");
+    const hint = missing.length
+      ? `还缺「${missing.join("」和「")}」回答。可以补录或生成新回答，无需勉强配对。`
+      : "请各选一份好、差回答，核对正文后再确认。";
+    preview.append(node("p", "pair-preview-status", hint));
+    return;
+  }
+  if (saved) preview.append(node("p", "pair-preview-status", "这两份回答已确认配对，请选择其他组合。"));
+  const comparison = node("details", "pair-comparison");
+  comparison.open = Boolean(previous?.open && previous.dataset.caseId === state.activeId);
+  comparison.dataset.caseId = state.activeId;
+  const grid = node("div", "pair-comparison-grid");
+  for (const [item, name] of entries) {
+    const column = node("section", `pair-answer ${item.label}`);
+    column.append(node("h4", "", `${item === good ? "优选" : "劣选"} · ${name}`), node("pre", "", item.content));
+    if (item.note) column.append(node("p", "pair-answer-note", `已保存的评价依据 · ${item.note}`));
+    grid.append(column);
+  }
+  comparison.append(node("summary", "", "对比两份完整回答与评价依据"), grid);
+  preview.append(comparison);
 }
 
 function renderPairs() {
@@ -630,6 +711,7 @@ function openNewCase(copy = false) {
 }
 
 function parseImport(text) {
+  text = text.replace(/^\uFEFF/, "");
   if (!text.trim()) throw new Error("请选择文件或粘贴 JSON / JSONL 内容。");
   let parsed;
   try { parsed = JSON.parse(text); }
@@ -642,8 +724,11 @@ function parseImport(text) {
   }
   const items = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.items) ? parsed.items : [parsed]);
   if (!items.length) throw new Error("文件中没有样本。");
+  if (items.length > 500) throw new Error("一次最多导入 500 个样本，请分批导入。");
   items.forEach((item, index) => {
-    if (!item || typeof item !== "object" || typeof item.prompt !== "string" || !item.prompt.trim()) throw new Error(`第 ${index + 1} 个样本缺少非空的 prompt 文本。`);
+    if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error(`第 ${index + 1} 个样本必须是 JSON 对象。`);
+    if ("chosen" in item || "rejected" in item) return; // The server validates the full preference schema.
+    if (typeof item.prompt !== "string" || !item.prompt.trim()) throw new Error(`第 ${index + 1} 个样本缺少非空的 prompt 文本。`);
   });
   return items;
 }
@@ -677,7 +762,35 @@ async function updateExportPreview() {
       item.append(node("strong", "", String(value ?? 0)), node("small", "", label));
       preview.append(item);
     }
-    if (Number(data.groups) < 2 && Number(data.pairs) > 0) preview.append(node("p", "export-preview-note", "当前只有一个分组，尚不能用于独立泛化验证。"));
+    if (!data.pairs) {
+      preview.append(node("p", "export-preview-note", "还没有可导出的偏好对。请在“待配对”中核对两份回答并确认。"));
+    } else if (!data.revision) {
+      preview.append(node("p", "export-preview-note", "请重启桌面 DPO 服务以启用新版分组检查和训练包下载。"));
+    } else {
+      const percent = (100 * data.eval_pairs / data.pairs).toFixed(1);
+      let summary = `训练 ${data.train_groups} 组 · 验证 ${data.eval_groups} 组 · 实际验证占比 ${percent}%`;
+      if (data.merged_groups) summary += ` · 相同输入合并了 ${data.merged_groups} 个重复分组`;
+      preview.append(node("p", "export-summary", summary));
+      if (Number(ratio) > 0 && !data.eval_pairs) {
+        preview.append(node("p", "export-preview-note", "只有一个独立分组，本次仅导出训练集。请补充其他独立分组后再做验证。"));
+      }
+      if (data.cyclic_case_ids?.length) {
+        const review = node("div", "export-review");
+        review.append(node("p", "export-preview-note", "同一输入存在循环偏好，例如 A 优于 B、B 优于 C、C 又优于 A。以下样本仍包含在导出中，建议先复核。"));
+        const titles = new Map(state.cases.map(item => [item.id, item.title]));
+        for (const id of data.cyclic_case_ids) {
+          const button = node("button", "text-button", `复核 · ${titles.get(id) || id} · ${id.slice(0, 6)}`);
+          button.type = "button";
+          button.addEventListener("click", () => busy(button, async () => {
+            await selectCase(id);
+            $("#export-dialog").close();
+            $(".saved-pairs-section").scrollIntoView({ block: "center" });
+          }, $("#export-error")));
+          review.append(button);
+        }
+        preview.append(review);
+      }
+    }
     updateExportButtons();
   } catch (error) {
     if (version !== state.exportPreviewVersion || ratio !== $("#export-ratio").value) return;
@@ -688,25 +801,33 @@ async function updateExportPreview() {
 
 function updateExportButtons() {
   $("#export-ratio").disabled = false;
+  const format = $("#export-format").value;
+  $("#export-footnote").textContent = format === "audit"
+    ? "审计文件含已保存的备注与来源，仅供追溯，请勿用作训练文件。"
+    : `训练包包含分集文件、校验清单${format === "llamafactory" ? "和 dataset_info.json" : ""}。完整备份请在服务关闭后复制本地数据目录。`;
   $$("[data-export]").forEach(button => {
     const split = button.dataset.export;
+    if (split === "bundle") button.hidden = format === "audit";
     const count = split === "train" ? state.exportPreview?.train_pairs : split === "eval" ? state.exportPreview?.eval_pairs : state.exportPreview?.pairs;
-    button.disabled = !count;
+    button.disabled = !count || !state.exportPreview?.revision || button.hidden || button.hasAttribute("aria-busy");
   });
 }
 
 async function downloadExport(split) {
   const format = $("#export-format").value;
   const ratio = $("#export-ratio").value;
-  const response = await fetch(`/api/export?format=${format}&split=${split}&eval_ratio=${encodeURIComponent(ratio)}`, { cache: "no-store" });
+  const revision = state.exportPreview?.revision;
+  if (!revision) throw new Error("请先刷新导出预览。");
+  const response = await fetch(`/api/export?format=${format}&split=${split}&eval_ratio=${encodeURIComponent(ratio)}&revision=${encodeURIComponent(revision)}`, { cache: "no-store" });
   if (!response.ok) {
     let data = {};
     try { data = await response.json(); } catch (_) { /* Show HTTP fallback. */ }
+    if (response.status === 400 && state.exportPreview?.revision === revision) await updateExportPreview();
     throw new Error(errorMessage(data, `导出失败（HTTP ${response.status}）。`));
   }
   const disposition = response.headers.get("Content-Disposition") || "";
   const match = /filename="?([^";]+)"?/i.exec(disposition);
-  const filename = match?.[1] || `dpo_${format}_${split}.${format === "llamafactory" ? "json" : "jsonl"}`;
+  const filename = match?.[1] || (split === "bundle" ? `dpo_${format}.zip` : `dpo_${format}_${split}.${format === "llamafactory" ? "json" : "jsonl"}`);
   saveBlob(await response.blob(), filename);
   toast("数据已准备好下载。");
 }
@@ -1400,6 +1521,7 @@ function deleteCaseFromWorkbench(button, caseId) {
       if (typeof DPOReview !== "undefined") DPOReview.forgetCandidate?.(caseId, candidate.id);
     }
     state.candidateFlows.delete(caseId);
+    state.pairDrafts.delete(caseId);
     for (const [jobId, job] of state.jobs) if (job.case_id === caseId) state.jobs.delete(jobId);
     if (state.analysisCaseId === caseId) {
       ++state.analysisVersion;
@@ -1469,7 +1591,12 @@ function bindEvents() {
   }));
   $("#case-list").addEventListener("click", event => {
     const button = event.target.closest("[data-case-id]");
-    if (button) busy(button, () => selectCase(button.dataset.caseId));
+    if (button) busy(button, async () => {
+      await selectCase(button.dataset.caseId);
+      if (state.filter === "pairing" && state.activeId === button.dataset.caseId) {
+        $(".pair-builder").scrollIntoView({ block: "center" });
+      }
+    });
   });
   $("#case-form").addEventListener("submit", event => {
     event.preventDefault();
@@ -1504,7 +1631,15 @@ function bindEvents() {
   });
   for (const container of [$("#candidates"), $("#analysis-results")]) {
   container.addEventListener("input", event => {
-    if (event.target.matches("textarea")) state.notes.set(event.target.closest("[data-candidate-id]").dataset.candidateId, event.target.value);
+    if (!event.target.matches("textarea")) return;
+    const id = event.target.closest("[data-candidate-id]")?.dataset.candidateId;
+    if (!id) return;
+    state.notes.set(id, event.target.value);
+    for (const card of $$("[data-candidate-id]")) {
+      if (card.dataset.candidateId !== id) continue;
+      const input = $("textarea", card);
+      if (input && input !== event.target) input.value = event.target.value;
+    }
   });
   container.addEventListener("focusout", event => {
     const card = event.target.closest?.("[data-candidate-id]");
@@ -1524,35 +1659,62 @@ function bindEvents() {
     const candidateId = card.dataset.candidateId;
     if (state.pendingCandidates.has(candidateId)) return;
     const caseId = card.dataset.caseId;
+    const detail = state.analysisDetail?.case.id === caseId ? state.analysisDetail : state.detail;
+    if (detail?.case.id !== caseId) return;
+    const current = detail.candidates?.find(item => item.id === candidateId);
+    if (!current) return;
+    if (state.workflowVersion < 2) return toast("请先重启桌面 DPO 服务再标注。", "error");
+    const label = button.dataset.label;
+    const changing = label && label !== current.label;
+    if (changing && state.pendingPairCases.has(caseId)) {
+      toast("正在保存偏好对，请稍后再改标。", "error");
+      return;
+    }
+    const pairIds = changing ? (detail.pairs || []).filter(pair => pair.chosen_id === candidateId || pair.rejected_id === candidateId).map(pair => pair.id).sort() : [];
+    const affected = pairIds.length;
+    if (affected && !confirm(`改标为「${labels[label]}」会撤销 ${affected} 对已确认偏好，并删除对应的配对原因。确定改标吗？`)) return;
     busy(button, async () => {
       setCandidateBusy(candidateId, true);
       try {
-      const note = $("textarea", card).value;
-      const body = { note };
-      if (button.dataset.label) body.label = button.dataset.label;
-      const detail = state.analysisDetail?.case.id === caseId ? state.analysisDetail : state.detail;
-      const affectsPairs = button.dataset.label && (detail?.pairs || []).some(pair => pair.chosen_id === candidateId || pair.rejected_id === candidateId);
-      await api(`/api/candidates/${encodeURIComponent(candidateId)}`, { method: "PATCH", body });
-      state.notes.delete(candidateId);
-      if (body.label) advanceAfterReview(caseId, candidateId, body.label, detail);
-      await refreshCase(caseId);
-      toast(button.dataset.label ? `已标记为「${labels[button.dataset.label]}」。${affectsPairs ? "相关偏好对已按最新标记更新。" : ""}` : "标注原因已保存。");
+        const note = state.notes.get(candidateId) ?? $("textarea", card).value;
+        const body = label ? { note, label } : { note };
+        body.expected = { label: current.label, note: current.note || "", pair_ids: pairIds };
+        try {
+          await api(`/api/candidates/${encodeURIComponent(candidateId)}`, { method: "PATCH", body });
+        } catch (error) {
+          if (error.status === 409) await refreshCase(caseId);
+          throw error;
+        }
+        if (state.notes.get(candidateId) === note) state.notes.delete(candidateId);
+        if (label) advanceAfterReview(caseId, candidateId, label, detail);
+        await refreshCase(caseId);
+        toast(label ? `已标记为「${labels[label]}」。${affected ? `已撤销 ${affected} 对相关偏好。` : ""}` : "标注原因已保存。");
       } finally { setCandidateBusy(candidateId, false); }
     });
   });
   }
   $("#chosen-select").addEventListener("change", updatePairButton);
   $("#rejected-select").addEventListener("change", updatePairButton);
+  $("#pair-note").addEventListener("input", event => {
+    const draft = pairDraftFor(state.activeId);
+    const key = pairKey(draft.chosen, draft.rejected);
+    if (event.target.value) draft.notes.set(key, event.target.value);
+    else draft.notes.delete(key);
+  });
   $("#save-pair").addEventListener("click", event => {
     const caseId = state.activeId;
     if (state.pendingPairCases.has(caseId)) return;
+    const draft = pairDraftFor(caseId);
+    const key = pairKey(draft.chosen, draft.rejected);
+    const body = { chosen_id: draft.chosen, rejected_id: draft.rejected, note: $("#pair-note").value };
     busy(event.currentTarget, async () => {
-      state.pendingPairCases.add(caseId);
+      state.pendingPairCases.set(caseId, key);
       try {
-      await api(`/api/cases/${encodeURIComponent(caseId)}/pairs`, { method: "POST", body: { chosen_id: $("#chosen-select").value, rejected_id: $("#rejected-select").value, note: $("#pair-note").value } });
-      if (state.activeId === caseId) $("#pair-note").value = "";
-      await refreshCase(caseId);
-      toast("偏好对已确认，已加入可导出数据。");
+        updatePairButton();
+        await api(`/api/cases/${encodeURIComponent(caseId)}/pairs`, { method: "POST", body });
+        if (draft.notes.get(key) === body.note) draft.notes.delete(key);
+        await refreshCase(caseId);
+        toast("偏好对已确认，已加入可导出数据。");
       } finally { state.pendingPairCases.delete(caseId); }
     }).finally(updatePairButton);
   });
@@ -1627,6 +1789,9 @@ function bindEvents() {
     const form = event.currentTarget;
     busy($("[type=submit]", form), async () => {
       const items = parseImport(form.elements.content.value);
+      if (state.workflowVersion < 2 && items.some(item => "chosen" in item || "rejected" in item)) {
+        throw new Error("请先重启桌面 DPO 服务再导入偏好数据，避免旧服务忽略两份回答。");
+      }
       const result = await api("/api/import", { method: "POST", body: { items } });
       await refreshBootstrap();
       if (result.case_ids?.length) await selectCase(result.case_ids[0]);

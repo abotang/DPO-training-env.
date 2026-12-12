@@ -525,10 +525,9 @@ class ScenarioStore(Store):
             ) if key in context}
         return rows
 
-    def _paired_rows(self):
-        rows = super()._paired_rows()
-        with self.connect() as db:
-            contexts = self._contexts(db)
+    def _read_pairs(self, db):
+        rows = super()._read_pairs(db)
+        contexts = self._contexts(db)
         for row in rows:
             row["context"] = contexts.get(row["case_id"])
             if row["context"]:

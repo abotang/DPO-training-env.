@@ -166,7 +166,7 @@ vm.runInContext(source, context);
     refreshCase = async id => { refreshedCase = id; };
     state.activeId = 'unrelated-case';
     state.detail = {case:{id:'unrelated-case'},pairs:[]};
-    state.analysisDetail = {case:{id:'analysis-b'},pairs:[]};
+    state.analysisDetail = {case:{id:'analysis-b'},pairs:[],candidates:[{id:'candidate-b',label:'pending',note:''}]};
     const card = element('inline-card');
     card.dataset = {caseId:'analysis-b',candidateId:'candidate-b'};
     card.querySelector = () => ({value:'依据来自输入'});
@@ -180,6 +180,7 @@ vm.runInContext(source, context);
     await settle();
     assert.equal(calls[0].url, '/api/candidates/candidate-b');
     assert.equal(calls[0].body.label, 'good');
+    assert.deepEqual(calls[0].body.expected, {label:'pending',note:'',pair_ids:[]});
     assert.equal(refreshedCase, 'analysis-b', 'inline labels refresh their own analysis case, not the currently selected sidebar case');
 
     assert.equal(typeof $('#analysis-delete-case').listeners.click, 'function');

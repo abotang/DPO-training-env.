@@ -12,7 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 import webbrowser
 
 from .providers import ActiveGenerationError, GenerationManager
-from .store import NotFound, ValidationError
+from .store import NotFound, ReviewConflict, ValidationError
 from .scenario_store import ScenarioStore as Store
 from .middleware import capture_situation, capture_initial_situation, is_initial_situation
 from .visibility import sanitize_situation
@@ -108,6 +108,20 @@ class Handler(BaseHTTPRequestHandler):
 
     def _route(self, method):
         if not self._guard(method != "GET"):
+            # Windows can reset a closing connection with unread POST data,
+            # hiding the 403 that was just sent. Discard only a bounded body.
+            self.close_connection = True
+            try:
+                remaining = int(self.headers.get("Content-Length", "0"))
+                if 0 < remaining <= MAX_BODY:
+                    self.connection.settimeout(.25)
+                    while remaining:
+                        chunk = self.rfile.read(min(remaining, 65536))
+                        if not chunk:
+                            break
+                        remaining -= len(chunk)
+            except (OSError, ValueError):
+                pass
             return
         path = urlsplit(self.path).path.rstrip("/") or "/"
         query = parse_qs(urlsplit(self.path).query)
@@ -121,7 +135,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send((Path(__file__).parent / "mozi_overlay.js").read_bytes(),
                                   mime="text/javascript; charset=utf-8")
             if path == "/api/bootstrap":
-                return self._send({"csrf_token": self.server.csrf_token, "stats": store.stats(), "providers": store.list_providers(), "cases": store.list_cases(), "snapshots": store.list_snapshots(), "templates": store.list_templates(), "middleware": store.get_middleware_config()})
+                return self._send({"csrf_token": self.server.csrf_token, "preference_workflow": 2,
+                                   "stats": store.stats(), "providers": store.list_providers(),
+                                   "cases": store.list_cases(), "snapshots": store.list_snapshots(),
+                                   "templates": store.list_templates(), "middleware": store.get_middleware_config()})
             if path == "/api/snapshots":
                 return self._send({"snapshots": store.list_snapshots()})
             if path == "/api/templates":
@@ -140,7 +157,12 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/export":
                 format = query.get("format", ["trl"])[0]
                 split = query.get("split", ["all"])[0]
-                records = store.export(format, split, query.get("eval_ratio", [.1])[0])
+                ratio = query.get("eval_ratio", [.1])[0]
+                revision = query.get("revision", [None])[0]
+                if split == "bundle":
+                    package = store.export_bundle(format, ratio, revision=revision)
+                    return self._send(package, mime="application/zip", filename=f"dpo_{format}.zip")
+                records = store.export(format, split, ratio, revision=revision)
                 if not records:
                     raise ValidationError("当前范围内没有已确认的偏好对，请先标注并确认配对")
                 if format == "llamafactory":
@@ -284,11 +306,11 @@ class Handler(BaseHTTPRequestHandler):
             self._route(method)
         except (NotFound, KeyError):
             self._send({"error": "记录不存在，请刷新后重试"}, 404)
-        except ActiveGenerationError as exc:
+        except (ActiveGenerationError, ReviewConflict) as exc:
             self._send({"error": str(exc)}, 409)
         except (ValidationError, ValueError) as exc:
             self._send({"error": str(exc)}, 400)
-        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
             pass
         except Exception as exc:
             print(f"DPO workbench request error: {type(exc).__name__}", flush=True)

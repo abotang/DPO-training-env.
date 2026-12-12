@@ -2,6 +2,8 @@
 
 import json
 import io
+import hashlib
+import zipfile
 import http.client
 import sqlite3
 import tempfile
@@ -263,6 +265,97 @@ class WorkbenchStoreTests(unittest.TestCase):
         self.assertEqual(preview["train_pairs"], len(self.store.export(split="train", eval_ratio=.25)))
         self.assertEqual(preview["eval_pairs"], len(self.store.export(split="eval", eval_ratio=.25)))
         self.assertEqual(preview["excluded_cases"], 1)
+
+    def test_case_stages_distinguish_missing_answers_pairing_pending_and_ready(self):
+        cid = self.new_case()
+
+        def stages():
+            return {name for name in ("incomplete", "pairing", "pending", "ready")
+                    if self.store.list_cases(status=name)}
+
+        self.assertEqual(stages(), {"incomplete"})
+        self.candidate(cid, "第一份", "bad")
+        other = self.candidate(cid, "第二份", "bad")
+        self.assertEqual(stages(), {"incomplete"})
+        self.assertEqual(self.store.list_cases()[0]["bad_count"], 2)
+        self.store.label_candidate(other, {"label": "neutral"})
+        self.assertEqual(stages(), {"incomplete"})
+        selected = self.candidate(cid, "第三份")
+        self.assertEqual(stages(), {"pending"})
+        self.store.label_candidate(selected, {"label": "good"})
+        self.assertEqual(stages(), {"pairing"})
+        self.candidate(cid, "新的候选")
+        self.assertEqual(stages(), {"pairing", "pending"})
+        rejected = self.store.get_case(cid)["candidates"][0]["id"]
+        self.store.add_pair(cid, {"chosen_id": selected, "rejected_id": rejected})
+        self.assertEqual(stages(), {"ready", "pending"})
+        self.assertEqual(self.store.list_cases(status="ready")[0]["good_count"], 1)
+
+    def test_cyclic_preferences_report_related_cases_without_changing_labels(self):
+        case_ids = [self.paired_case(chosen=a, rejected=b)[0]
+                    for a, b in (("A", "B"), ("B", "C"), ("C", " A\r\n"))]
+        separate = self.paired_case(prompt="另一个问题", chosen="A", rejected="C")
+        self.assertCountEqual(self.store.export_preview()["cyclic_case_ids"], case_ids)
+        self.assertEqual(len(self.store.export()), 4)
+        self.store.delete_pair(self.store.get_case(case_ids[-1])["pairs"][0]["id"])
+        self.assertEqual(self.store.export_preview()["cyclic_case_ids"], [])
+        self.assertEqual(self.store.get_case(separate[0])["pairs"][0]["id"], separate[3])
+
+    def test_bundle_contains_matching_splits_hashes_and_only_training_fields(self):
+        for i in range(4):
+            self.paired_case(prompt=f"库存 {i}")
+        for fmt, ext in (("trl", "jsonl"), ("llamafactory", "json")):
+            with self.subTest(fmt=fmt):
+                preview = self.store.export_preview(.1)
+                self.assertGreater(preview["train_pairs"], 0)
+                self.assertGreater(preview["eval_pairs"], 0)
+                package = self.store.export_bundle(fmt, .1, revision=preview["revision"])
+                with zipfile.ZipFile(io.BytesIO(package)) as archive:
+                    manifest = json.loads(archive.read("manifest.json"))
+                    self.assertEqual(manifest["revision"], preview["revision"])
+                    self.assertNotIn("cyclic_case_ids", manifest)
+                    self.assertEqual("dataset_info.json" in archive.namelist(), fmt == "llamafactory")
+                    for split in ("train", "eval"):
+                        filename = f"dpo_{split}.{ext}"
+                        data = archive.read(filename)
+                        self.assertNotIn("人工复核", data.decode())
+                        self.assertNotIn("优选符合库存", data.decode())
+                        self.assertEqual(manifest["files"][filename]["sha256"], hashlib.sha256(data).hexdigest())
+                        if fmt == "llamafactory":
+                            records = json.loads(data)
+                            info = json.loads(archive.read("dataset_info.json"))[f"dpo_{split}"]
+                            self.assertTrue(info["ranking"])
+                            self.assertEqual(set(info["columns"].values()), set(records[0]))
+                            self.assertEqual(info["file_name"], filename)
+                        else:
+                            records = [json.loads(line) for line in data.splitlines()]
+                        self.assertEqual(len(records), preview[split + "_pairs"])
+                        self.assertEqual(records, self.store.export(fmt, split, .1))
+
+    def test_single_group_is_train_and_zero_ratio_omits_eval_files(self):
+        with self.assertRaises(ValueError):
+            self.store.export_bundle()
+        self.paired_case()
+        self.assertEqual(self.store.export_preview(.5)["train_pairs"], 1)
+        self.assertEqual(self.store.export_preview(.5)["eval_pairs"], 0)
+        self.paired_case(prompt="另一输入")
+        with zipfile.ZipFile(io.BytesIO(self.store.export_bundle("llamafactory", 0))) as archive:
+            self.assertNotIn("dpo_eval.json", archive.namelist())
+            self.assertEqual(list(json.loads(archive.read("dataset_info.json"))), ["dpo_train"])
+        with self.assertRaises(ValueError):
+            self.store.export_bundle("audit")
+
+    def test_stale_preview_cannot_be_used_for_other_splits_or_new_pair_set(self):
+        _, _, _, old = self.paired_case()
+        rev = self.store.export_preview(.1)["revision"]
+        self.assertEqual(len(self.store.export(revision=rev)), 1)
+        with self.assertRaisesRegex(ValueError, "重新预览"):
+            self.store.export_bundle("trl", .3, revision=rev)
+        self.store.delete_pair(old)
+        self.paired_case(prompt="另一个输入")
+        for fn in (self.store.export, self.store.export_bundle):
+            with self.assertRaisesRegex(ValueError, "重新预览"):
+                fn(revision=rev)
 
     def test_local_credentials_remain_bound_to_original_provider_url_after_restart(self):
         provider = {
@@ -590,6 +683,51 @@ class WorkbenchHTTPTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["chosen"], [{"role": "assistant", "content": "药水售完"}])
         self.assertEqual(rows[0]["rejected"], [{"role": "assistant", "content": "可以购买药水"}])
+
+    def test_preference_import_review_and_bundle_http(self):
+        items = [{"prompt": f"库存为 {count} 件", "chosen": f"有 {count} 件", "rejected": "售完"}
+                 for count in (1, 2, 3)]
+        status, _, data = self.request("POST", "/api/import", {"items": items}, token=True)
+        self.assertEqual(status, 201)
+        cases = json.loads(data)["case_ids"]
+        self.assertEqual(len(cases), len(items))
+        status, _, data = self.request("GET", "/api/cases?status=pairing")
+        self.assertEqual(len(json.loads(data)["cases"]), 3)
+        self.assertEqual(self.request("GET", "/api/export?split=bundle")[0], 400)
+        for cid in cases:
+            _, _, data = self.request("GET", "/api/cases/" + cid)
+            good, bad = json.loads(data)["candidates"]
+            status, _, _ = self.request("POST", f"/api/cases/{cid}/pairs", {
+                "chosen_id": good["id"], "rejected_id": bad["id"],
+            }, token=True)
+            self.assertIn(status, (200, 201))
+        preview = json.loads(self.request("GET", "/api/export/preview")[2])
+        path = "/api/export?format=trl&split=bundle&revision=" + preview["revision"]
+        status, headers, body = self.request("GET", path)
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Content-Type"], "application/zip")
+        with zipfile.ZipFile(io.BytesIO(body)) as archive:
+            self.assertEqual(set(archive.namelist()), {"manifest.json", "dpo_train.jsonl", "dpo_eval.jsonl"})
+            self.assertEqual(json.loads(archive.read("manifest.json"))["pairs"], 3)
+        self.assertEqual(self.request("GET", path + "&eval_ratio=0")[0], 400)
+
+    def test_stale_tab_does_not_remove_new_pairs_or_overwrite_a_saved_note(self):
+        store = self.server.store
+        case_id = store.import_items([{"prompt": "库存", "chosen": "有", "rejected": "售完"}])["case_ids"][0]
+        good, bad = store.get_case(case_id)["candidates"]
+        old = {"label": "good", "note": "", "pair_ids": []}
+        endpoint = "/api/candidates/" + good["id"]
+        pair = store.add_pair(case_id, {"chosen_id": good["id"], "rejected_id": bad["id"]})["pairs"][0]
+        status, _, _ = self.request("PATCH", endpoint, {"label": "bad", "expected": old}, token=True)
+        self.assertEqual(status, 409)
+        self.assertEqual(store.get_case(case_id)["pairs"], [pair])
+        self.assertEqual(self.request("PATCH", endpoint, {"note": "已核对", "expected": old}, token=True)[0], 200)
+        self.assertEqual(self.request("PATCH", endpoint, {"note": "旧窗口", "expected": old}, token=True)[0], 409)
+        self.assertEqual(store.get_case(case_id)["candidates"][0]["note"], "已核对")
+        current = {**old, "note": "已核对", "pair_ids": [pair["id"]]}
+        status, _, _ = self.request("PATCH", endpoint, {"label": "bad", "expected": current}, token=True)
+        self.assertEqual(status, 200)
+        self.assertEqual(store.get_case(case_id)["pairs"], [])
 
     def test_delete_routes_require_token_and_return_updated_data(self):
         case_id = self.server.store.create_case({"prompt": "游戏输入"})["case"]["id"]

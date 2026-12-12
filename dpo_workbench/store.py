@@ -14,6 +14,8 @@ import threading
 from urllib.parse import urlsplit
 import uuid
 
+from .export_plan import ExportPlan, normalized
+from .preference_import import normalize_import_item
 from .providers import default_enable_thinking
 
 
@@ -22,6 +24,10 @@ class ValidationError(ValueError):
 
 
 class NotFound(KeyError):
+    pass
+
+
+class ReviewConflict(ValidationError):
     pass
 
 
@@ -39,10 +45,6 @@ def text_field(value, name, limit=200000, required=False):
     if len(value) > limit or (required and not value.strip()):
         raise ValidationError(f"{name}不能为空且不能超过 {limit} 字" if required else f"{name}不能超过 {limit} 字")
     return value
-
-
-def normalized(text):
-    return text.replace("\r\n", "\n").replace("\r", "\n").strip()
 
 
 def prompt_key(system_prompt, prompt):
@@ -200,17 +202,36 @@ class Store:
         return {"case": case, "candidates": candidates, "pairs": pairs}
 
     def list_cases(self, search="", status="all"):
-        if status not in ("all", "pending", "ready"):
+        if status not in ("all", "pending", "pairing", "incomplete", "ready"):
             raise ValidationError("未知筛选状态")
         with self.connect() as db:
             rows = db.execute("""SELECT c.*,
-                (SELECT COUNT(*) FROM candidates r WHERE r.case_id=c.id) candidate_count,
-                (SELECT COUNT(*) FROM candidates r WHERE r.case_id=c.id AND r.label='pending') pending_count,
+                COALESCE(a.candidate_count,0) candidate_count,COALESCE(a.pending_count,0) pending_count,
+                COALESCE(a.good_count,0) good_count,COALESCE(a.bad_count,0) bad_count,
                 (SELECT COUNT(*) FROM pairs p WHERE p.case_id=c.id) pair_count
-                FROM cases c ORDER BY c.updated_at DESC,c.rowid DESC""")
+                FROM cases c LEFT JOIN (
+                    SELECT case_id,COUNT(*) candidate_count,SUM(label='pending') pending_count,
+                           SUM(label='good') good_count,SUM(label='bad') bad_count
+                    FROM candidates GROUP BY case_id
+                ) a ON c.id=a.case_id ORDER BY c.updated_at DESC,c.rowid DESC""")
             items = [self._case(row) for row in rows]
         keyword = search.casefold().strip()
-        return [c for c in items if (not keyword or keyword in (c["title"] + "\n" + c["prompt"] + "\n" + " ".join(c["tags"])).casefold()) and (status == "all" or (status == "ready" and c["pair_count"] > 0) or (status == "pending" and (c["pending_count"] > 0 or c["pair_count"] == 0)))]
+        result = []
+        for item in items:
+            if keyword and keyword not in "\n".join([item["title"], item["system_prompt"], item["prompt"], *item["tags"]]).casefold():
+                continue
+            # Further candidates can still be awaiting review after a first pair.
+            stages = ["pending"] if item["pending_count"] else []
+            if item["pair_count"]:
+                stages.append("ready")
+            elif item["good_count"] and item["bad_count"]:
+                stages.append("pairing")
+            elif not stages:
+                stages.append("incomplete")
+            item["stages"] = stages
+            if status == "all" or status in stages:
+                result.append(item)
+        return result
 
     def _insert_candidate(self, db, case_id, data):
         self._find(db, "cases", case_id)
@@ -244,7 +265,7 @@ class Store:
         return self.get_case(case_id)
 
     def label_candidate(self, identifier, data):
-        if not isinstance(data, dict) or set(data) - {"label", "note"}:
+        if not isinstance(data, dict) or set(data) - {"label", "note", "expected"}:
             raise ValidationError("只能修改候选回答的标注和备注")
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -256,6 +277,11 @@ class Store:
             invalid = []
             if label != row["label"]:
                 invalid = [r["id"] for r in db.execute("SELECT id FROM pairs WHERE chosen_id=? OR rejected_id=?", (identifier, identifier))]
+            if "expected" in data:
+                expected = {"label": row["label"], "note": row["note"], "pair_ids": sorted(invalid)}
+                if expected != data["expected"]:
+                    raise ReviewConflict("该回答的标注或关联配对已变化，本次修改未保存。请核对最新内容后再提交。")
+            if invalid:
                 db.execute("DELETE FROM pairs WHERE chosen_id=? OR rejected_id=?", (identifier, identifier))
             db.execute("UPDATE candidates SET label=?,note=? WHERE id=?", (label, note, identifier))
             self._audit(db, row["case_id"], "candidate_reviewed", {"candidate_id": identifier, "old_label": row["label"], "label": label, "note": note, "invalidated_pairs": invalid})
@@ -355,6 +381,7 @@ class Store:
             db.execute("BEGIN IMMEDIATE")
             for index, item in enumerate(items):
                 try:
+                    item = normalize_import_item(item)
                     case_id = self._insert_case(db, item)
                     candidates = item.get("candidates", [])
                     if not isinstance(candidates, list) or len(candidates) > 100:
@@ -368,56 +395,56 @@ class Store:
 
     def _paired_rows(self):
         with self.connect() as db:
-            return [dict(r) for r in db.execute("""SELECT p.*,c.title,c.prompt,c.system_prompt,c.prompt_hash,c.tags,
-                a.content chosen,b.content rejected,a.model chosen_model,b.model rejected_model,
-                a.source chosen_source,b.source rejected_source,a.metadata chosen_metadata,b.metadata rejected_metadata,
-                a.note chosen_note,b.note rejected_note FROM pairs p JOIN cases c ON c.id=p.case_id
-                JOIN candidates a ON a.id=p.chosen_id JOIN candidates b ON b.id=p.rejected_id
-                WHERE a.label='good' AND b.label='bad' ORDER BY p.created_at,p.rowid""")]
+            db.execute("BEGIN")
+            return self._read_pairs(db)
 
-    @staticmethod
-    def _split(row, ratio):
-        grouping = row.get("split_hash") or row["prompt_hash"]
-        return "eval" if int(grouping[:16], 16) / 2**64 < ratio else "train"
+    def _read_pairs(self, db):
+        return [dict(r) for r in db.execute("""SELECT p.*,c.title,c.prompt,c.system_prompt,c.prompt_hash,c.tags,
+            a.content chosen,b.content rejected,a.model chosen_model,b.model rejected_model,
+            a.source chosen_source,b.source rejected_source,a.metadata chosen_metadata,b.metadata rejected_metadata,
+            a.note chosen_note,b.note rejected_note FROM pairs p JOIN cases c ON c.id=p.case_id
+            JOIN candidates a ON a.id=p.chosen_id AND a.case_id=p.case_id
+            JOIN candidates b ON b.id=p.rejected_id AND b.case_id=p.case_id
+            WHERE a.label='good' AND b.label='bad' ORDER BY p.created_at,p.rowid""")]
+
+    def _export_plan(self, eval_ratio, *, audit=False, revision=None):
+        ratio = ratio_value(eval_ratio)
+        with self.connect() as db:
+            # Pairs, context and review history must refer to one SQLite snapshot.
+            db.execute("BEGIN")
+            rows = self._read_pairs(db)
+            total = db.execute("SELECT COUNT(*) FROM cases").fetchone()[0]
+            if audit and rows:
+                history = {row["case_id"]: [] for row in rows}
+                for event in db.execute("SELECT case_id,action,payload,created_at FROM reviews ORDER BY created_at,rowid"):
+                    if event["case_id"] in history:
+                        history[event["case_id"]].append({
+                            "action": event["action"], "payload": json.loads(event["payload"]),
+                            "created_at": event["created_at"],
+                        })
+                for row in rows:
+                    row["review_history"] = history[row["case_id"]]
+        plan = ExportPlan(rows, ratio, total)
+        if revision is not None and revision != plan.preview["revision"]:
+            raise ValidationError("偏好对或数据划分已变化，请重新预览后下载同一批次的训练集和验证集")
+        return plan
 
     def export_preview(self, eval_ratio=.1):
-        ratio = ratio_value(eval_ratio)
-        rows = self._paired_rows()
-        count = len({r["case_id"] for r in rows})
-        eval_count = sum(self._split(r, ratio) == "eval" for r in rows)
-        groups = {r.get("split_hash") or r["prompt_hash"] for r in rows}
-        return {"pairs": len(rows), "train_pairs": len(rows) - eval_count, "eval_pairs": eval_count, "cases": count, "excluded_cases": self.stats()["cases"] - count, "groups": len(groups)}
+        return self._export_plan(eval_ratio).preview
 
-    def export(self, format="trl", split="all", eval_ratio=.1):
+    def export(self, format="trl", split="all", eval_ratio=.1, *, revision=None):
         if format not in ("trl", "llamafactory", "audit") or split not in ("all", "train", "eval"):
             raise ValidationError("未知导出格式或数据划分")
-        ratio = ratio_value(eval_ratio)
-        rows = self._paired_rows()
-        records = []
-        for row in rows:
-            partition = self._split(row, ratio)
-            if split != "all" and partition != split:
-                continue
-            if format == "trl":
-                messages = []
-                if row["system_prompt"]:
-                    messages.append({"role": "system", "content": row["system_prompt"]})
-                messages.append({"role": "user", "content": row["prompt"]})
-                record = {"prompt": messages, "chosen": [{"role": "assistant", "content": row["chosen"]}], "rejected": [{"role": "assistant", "content": row["rejected"]}]}
-            elif format == "llamafactory":
-                record = {"instruction": row["prompt"], "input": "", "system": row["system_prompt"], "chosen": row["chosen"], "rejected": row["rejected"]}
-            else:
-                record = dict(row)
-                record["split"] = partition
-                record["schema_version"] = 1
-                for field in ("tags", "chosen_metadata", "rejected_metadata"):
-                    record[field] = json.loads(record[field])
-                with self.connect() as db:
-                    record["review_history"] = [dict(r) for r in db.execute("SELECT action,payload,created_at FROM reviews WHERE case_id=? ORDER BY created_at,rowid", (row["case_id"],))]
-                for event in record["review_history"]:
-                    event["payload"] = json.loads(event["payload"])
-            records.append(record)
-        return records
+        plan = self._export_plan(eval_ratio, audit=format == "audit", revision=revision)
+        return plan.records(format, split)
+
+    def export_bundle(self, format="trl", eval_ratio=.1, *, revision=None):
+        if format not in ("trl", "llamafactory"):
+            raise ValidationError("训练包仅支持 TRL 或 LLaMA-Factory 格式")
+        plan = self._export_plan(eval_ratio, revision=revision)
+        if not plan.rows:
+            raise ValidationError("尚无可导出的偏好对，请先标注并确认配对")
+        return plan.bundle(format)
 
     def save_provider(self, data):
         if not isinstance(data, dict):

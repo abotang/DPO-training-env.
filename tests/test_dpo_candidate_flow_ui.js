@@ -26,6 +26,8 @@ class Element {
     };
   }
   get children() { return this.childNodes.filter(child => child instanceof Element && child.tagName !== "#text"); }
+  get options() { return this.children; }
+  add(option) { this.append(option); }
   get firstElementChild() { return this.children[0] || null; }
   get lastChild() { return this.childNodes.at(-1); }
   get isConnected() { return this === document.body || Boolean(this.parentElement?.isConnected); }
@@ -54,6 +56,7 @@ class Element {
     this.append(...children);
   }
   setAttribute(name, value) { this.attributes[name] = String(value); if (name === "class") this.className = String(value); }
+  hasAttribute(name) { return Object.hasOwn(this.attributes, name); }
   removeAttribute(name) { delete this.attributes[name]; }
   matches(selector) {
     return selector.split(",").some(part => {
@@ -94,11 +97,14 @@ document = {
   },
   querySelectorAll: selector => body.querySelectorAll(selector)
 };
-const context = vm.createContext({ document, Map, Set, console, setTimeout, assert, scrolls, Element });
+class Option extends Element {
+  constructor(label, value) { super("option"); this.textContent = label; this.value = value; }
+}
+const context = vm.createContext({ document, Map, Set, console, setTimeout, assert, scrolls, Element, Option, confirm: () => false });
 vm.runInContext(fs.readFileSync(path.join(web, "review.js"), "utf8"), context);
 vm.runInContext(source, context);
 const handlersStart = source.indexOf('  for (const container of [$("#candidates"), $("#analysis-results")])');
-const handlersEnd = source.indexOf('  $("#chosen-select").addEventListener', handlersStart);
+const handlersEnd = source.indexOf('  $("#generate").addEventListener', handlersStart);
 vm.runInContext(source.slice(handlersStart, handlersEnd), context);
 const continueStart = source.indexOf('  $("#analysis-continue").addEventListener');
 const continueEnd = source.indexOf('  $("#analysis-provider").addEventListener', continueStart);
@@ -144,6 +150,7 @@ vm.runInContext(source.slice(continueStart, continueEnd), context);
     const textarea=card.querySelector('textarea');
     textarea.value='unsaved reasoning';document.activeElement=textarea;
     await right.dispatch('input',{target:textarea});
+    assert.equal(main.querySelector('textarea').value,'unsaved reasoning','both review panes show the latest draft');
     const raw=card.querySelector('.analysis-raw-result');raw.open=true;await raw.dispatch('toggle');
     const preview=card.querySelector('.review-panel');preview.open=false;await preview.dispatch('toggle');
     detail.candidates.push(make('new-c','pending','2026-01-01T00:00:07Z'));
@@ -225,6 +232,144 @@ vm.runInContext(source.slice(continueStart, continueEnd), context);
     assert.ok(textCard.querySelector('.analysis-text-answer').textContent.includes('己方西侧分布'));
     assert.equal(textCard.querySelector('.analysis-raw-result'),null,'new prose is visible directly, without a raw JSON disclosure');
     assert.equal(textCard.querySelector('.review-panel').open,false,'map review starts collapsed below the readable answer');
+
+    const caseA = {case:{id:'pair-a',title:'Sample A'},pairs:[],candidates:[
+      {...make('first','good','1'),content:'<i>literal</i> '+ 'a'.repeat(10000),note:'Saved rationale'},
+      {...make('second','bad','2'),content:'b'.repeat(12000)}
+    ]};
+    const caseB = {case:{id:'pair-b',title:'Sample B'},pairs:[],candidates:[
+      make('third','bad','1'),make('fourth','bad','2')
+    ]};
+    const pick=$('#chosen-select'), reject=$('#rejected-select'), note=$('#pair-note'), savePair=$('#save-pair'), compare=$('#pair-preview');
+    const setNote=async value=>{ note.value=value; await note.dispatch('input'); };
+    let pendingSave, calls=0;
+    api=async(url,options={})=>{
+      if(options.method==='POST'){
+        calls++;
+        await new Promise(resolve=>{pendingSave=resolve;});
+        caseA.pairs.push({id:'confirmed',...options.body});
+        return caseA;
+      }
+      if(options.method==='PATCH'){
+        calls++;
+        const candidate=caseA.candidates.find(item=>url.endsWith('/'+item.id));
+        if(options.body.label && candidate.label!==options.body.label) {
+          assert.deepEqual(options.body.expected.pair_ids,['confirmed']);
+          caseA.pairs=[];
+        }
+        Object.assign(candidate,options.body);
+        return caseA;
+      }
+      return url.endsWith('/pair-a')?caseA:caseB;
+    };
+    refreshCase=async id=>{if(id===state.activeId) await selectCase(id,{keepInputs:true});};
+    await selectCase('pair-a');
+    assert.equal(pick.value,'first','one good answer is preselected');
+    assert.equal(reject.value,'second','one bad answer is preselected');
+    assert.equal(savePair.disabled,false);
+    assert.equal(calls,0,'preselection is not confirmation');
+    const comparison=compare.querySelector('details');
+    comparison.open=true;
+    const texts=comparison.querySelectorAll('pre');
+    assert.equal(texts.length,2);
+    texts.forEach((el,index)=>assert.equal(el.textContent,caseA.candidates[index].content,'full literal content is available side by side'));
+    assert.ok(comparison.textContent.includes('Saved rationale'));
+    await setNote('draft A');
+    await selectCase('pair-a');
+    assert.equal(note.value,'draft A','reopening the same sample keeps the reason');
+    assert.ok(compare.querySelector('details').open,'refresh retains the open comparison');
+    await selectCase('pair-b');
+    assert.equal(savePair.disabled,true,'no winner when both answers are bad');
+    assert.equal(note.value,'');
+    assert.equal(compare.querySelector('details'),null,'the previous comparison is removed');
+    await selectCase('pair-a');
+    assert.equal(note.value,'draft A','switching back restores the draft');
+    caseA.candidates.push({...make('another','bad','3'),content:'alternate'});
+    await refreshCase('pair-a');
+    await savePair.dispatch('click');
+    assert.equal(calls,1);
+    assert.equal(note.disabled,true,'the submitted reason is locked while saving');
+    reject.value='another'; await reject.dispatch('change');
+    assert.equal(note.disabled,false,'a different draft remains editable while saving');
+    assert.equal(note.value,'','a different pair has a separate draft');
+    await setNote('draft alternate');
+    pendingSave(); await settle();
+    assert.equal(note.value,'draft alternate','late save responses preserve newer drafts');
+    assert.equal(caseA.pairs[0].note,'draft A');
+    assert.equal(savePair.disabled,false);
+    reject.value='second'; await reject.dispatch('change');
+    assert.equal(note.value,'','only the submitted draft is cleared');
+    assert.equal(savePair.disabled,true,'a confirmed pair cannot be submitted again');
+    assert.ok(compare.textContent.includes('已确认'));
+    await savePair.dispatch('click');
+    assert.equal(calls,1,'duplicate confirmation makes no request');
+    let confirmations=0;
+    confirm=message=>{confirmations++; assert.match(message,/1 对/);return false;};
+    chooseFlowCandidate('pair-a','first',true);
+    const relabel=async label=>{
+      const button=main.querySelectorAll('[data-label]').find(item=>item.dataset.label===label);
+      await main.dispatch('click',{target:button});await settle();
+    };
+    await relabel('neutral');
+    assert.equal(confirmations,1);
+    assert.equal(calls,1,'cancel keeps the confirmed pair and prevents the PATCH');
+    assert.equal(caseA.pairs.length,1);
+    await relabel('good');
+    assert.equal(confirmations,1,'reapplying the label does not prompt for removal');
+    assert.equal(caseA.pairs.length,1);
+    chooseFlowCandidate('pair-a','first',true);
+    confirm=()=>true;
+    await relabel('neutral');
+    assert.equal(caseA.pairs.length,0);
+    assert.equal(savePair.disabled,true);
+  })()`, context);
+  await vm.runInContext(`(async () => {
+    assert.equal(parseImport('\\uFEFF{"instruction":"库存","chosen":"有","rejected":"空"}').length,1);
+    const chat = {prompt:[{role:'user',content:'库存'}],chosen:[{role:'assistant',content:'有'}],rejected:[{role:'assistant',content:'空'}]};
+    assert.equal(parseImport(JSON.stringify(chat)).length,1);
+    assert.throws(()=>parseImport(JSON.stringify(Array(501).fill(chat))),/500/);
+    assert.equal(stageLabel('incomplete',{bad_count:2,candidate_count:2}),'缺少优选回答');
+    assert.ok(caseStages({stages:['ready','pending']}).includes('ready'));
+    assert.ok(!caseStages({stages:['incomplete']}).includes('pending'));
+    const buttons={};
+    for (const split of ['bundle','train','eval','all']) {
+      const button = new Element('button');
+      button.dataset.export=split;
+      buttons[split]=button;
+      document.body.append(button);
+    }
+    $('#export-format').value='trl';
+    $('#export-ratio').value='0.1';
+    const summary={pairs:3,train_pairs:3,eval_pairs:0,cases:2,groups:1,train_groups:1,eval_groups:0,revision:'id-a'};
+    api=async()=>summary;
+    await updateExportPreview();
+    assert.equal(buttons.eval.disabled,true);
+    assert.equal(buttons.bundle.disabled,false);
+    assert.ok($('#export-preview').textContent.includes('只有一个独立分组'));
+    $('#export-format').value='audit';
+    updateExportButtons();
+    assert.equal(buttons.bundle.hidden,true);
+    assert.equal(buttons.all.disabled,false);
+    $('#export-format').value='llamafactory';
+    let finishOld;
+    api=async()=>new Promise(resolve=>{finishOld=resolve;});
+    const oldPreview=updateExportPreview();
+    assert.equal(buttons.bundle.disabled,true);
+    api=async()=>({...summary,groups:2,train_pairs:2,eval_pairs:1,eval_groups:1,revision:'id-b',cyclic_case_ids:['review']});
+    await updateExportPreview();
+    finishOld(summary);
+    await oldPreview;
+    assert.equal(buttons.eval.disabled,false);
+    assert.equal(buttons.bundle.hidden,false);
+    assert.ok($('#export-preview').textContent.includes('33.3%'));
+    assert.ok($('#export-preview').textContent.includes('循环偏好'));
+    assert.ok($('#export-footnote').textContent.includes('dataset_info.json'));
+    let requestURL,filename;
+    fetch=async url=>{requestURL=url;return {ok:true,headers:{get:()=>null},blob:async()=>({})};};
+    saveBlob=(_,name)=>{filename=name;};
+    await downloadExport('bundle');
+    assert.ok(requestURL.includes('revision=id-b'));
+    assert.equal(filename,'dpo_llamafactory.zip');
   })()`, context);
   console.log("DPO compact candidate evaluation flow tests passed");
 })().catch(error => { console.error(error); process.exitCode = 1; });

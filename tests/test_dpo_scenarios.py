@@ -11,6 +11,7 @@ from dpo_workbench.scenario_store import (
     LEGACY_DEFAULT_SYSTEM, MAX_SNAPSHOT_CHARS, ScenarioStore,
 )
 from dpo_workbench.store import NotFound, Store, ValidationError
+from dpo_workbench.export_plan import ExportPlan
 from dpo_workbench.analysis_agent import ANALYSIS_INSTRUCTION, ANALYSIS_SYSTEM
 
 
@@ -216,6 +217,39 @@ class ScenarioStoreTests(unittest.TestCase):
         self.assertEqual(len({row["split_hash"] for row in rows}), 1)
         self.assertEqual(len({row["split"] for row in rows}), 1)
         self.assertEqual({row["context"]["generalization_group"] for row in rows}, {"商店布局变体"})
+
+    def test_manual_copy_must_stay_with_all_stages_of_the_source(self):
+        snapshot = self.snapshot(generalization_group="groupD")
+        original = self.scenario_case(snapshot)["case"]
+        self.pair(original["id"])
+        self.pair(self.scenario_case(snapshot, template="phase_later")["case"]["id"])
+        copy = self.store.import_items([{
+            "prompt": "  " + original["prompt"] + "\n", "system_prompt": original["system_prompt"],
+            "chosen": "已无现货", "rejected": "库存充足",
+        }])["case_ids"][0]
+        chosen, rejected = self.store.get_case(copy)["candidates"]
+        self.store.add_pair(copy, {"chosen_id": chosen["id"], "rejected_id": rejected["id"]})
+        self.pair(self.store.create_case({"prompt": "游戏中的其他问题"})["case"]["id"])
+        preview = self.store.export_preview(.1)
+        self.assertEqual((preview["groups"], preview["merged_groups"]), (2, 1))
+        rows = self.store.export("audit", eval_ratio=.1)
+        self.assertEqual({row["split"] for row in rows}, {"train", "eval"})
+        self.assertEqual(len({row["effective_split_hash"] for row in rows[:3]}), 1)
+        self.assertEqual(len({row["split"] for row in rows[:3]}), 1)
+        self.assertEqual(rows[0]["split_hash"], rows[2]["effective_split_hash"])
+        self.assertIsNone(rows[2]["context"])
+
+    def test_groups_merge_transitively_and_independently_of_read_order(self):
+        def plan(links):
+            rows = [{"id": str(i), "case_id": str(i), "prompt_hash": prompt * 64, "split_hash": group * 64,
+                     "chosen": f"好 {i}", "rejected": "差"} for i, (prompt, group) in enumerate(links)]
+            result = ExportPlan(rows, .1, len(rows))
+            self.assertEqual(result.preview["groups"], 2)
+            return {row["split_hash"][0]: row["split"] for row in rows}
+        links = [("1", "f"), ("2", "e"), ("1", "e"), ("2", "c"), ("3", "d")]
+        expected = {"f": "eval", "e": "eval", "c": "eval", "d": "train"}
+        self.assertEqual(plan(links), expected)
+        self.assertEqual(plan(reversed(links)), expected)
 
     def test_same_scenario_inherits_existing_explicit_group_for_later_times(self):
         first = self.snapshot(generalization_group="可迁移商店任务")
