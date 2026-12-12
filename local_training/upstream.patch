@@ -1,0 +1,2727 @@
+diff --git a/src/llamafactory/extras/ploting.py b/src/llamafactory/extras/ploting.py
+index be89bcc..a620c9e 100644
+--- a/src/llamafactory/extras/ploting.py
++++ b/src/llamafactory/extras/ploting.py
+@@ -20,6 +20,7 @@ from typing import Any
+ from transformers.trainer import TRAINER_STATE_NAME
+
+ from . import logging
++from .board_metrics import OVERVIEW_ORDER, PANELS
+ from .packages import is_matplotlib_available
+
+
+@@ -46,24 +47,84 @@ def smooth(scalars: list[float]) -> list[float]:
+     return smoothed
+
+
+-def gen_loss_plot(trainer_log: list[dict[str, Any]]) -> "matplotlib.figure.Figure":
+-    r"""Plot loss curves in LlamaBoard."""
+-    plt.close("all")
+-    plt.switch_backend("agg")
+-    fig = plt.figure()
+-    ax = fig.add_subplot(111)
+-    steps, losses = [], []
+-    for log in trainer_log:
+-        if log.get("loss", None):
+-            steps.append(log["current_steps"])
+-            losses.append(log["loss"])
+-
+-    ax.plot(steps, losses, color="#1f77b4", alpha=0.4, label="original")
+-    ax.plot(steps, smooth(losses), color="#1f77b4", label="smoothed")
+-    ax.legend()
+-    ax.set_xlabel("step")
+-    ax.set_ylabel("loss")
+-    return fig
++def _finite_number(value: Any) -> bool:
++    return isinstance(value, (float, int)) and not isinstance(value, bool) and math.isfinite(value)
++
++
++def gen_loss_plot(trainer_log: list[dict[str, Any]], lang: str = "en", group: str = "all") -> "matplotlib.figure.Figure | None":
++    """Render available metrics against their recorded optimizer steps, on separate scales."""
++    from matplotlib import font_manager
++    from matplotlib.figure import Figure
++    from matplotlib.ticker import MaxNLocator
++
++    if group in PANELS:
++        candidates = PANELS[group]
++    else:
++        by_name = {panel[0]: panel for family in PANELS.values() for panel in family}
++        candidates = [by_name[name] for name in OVERVIEW_ORDER]
++    keys = {key for _, _, metrics in candidates for key, _, _ in metrics}
++    points = {}
++    for entry in trainer_log:
++        step = entry.get("current_steps")
++        if not _finite_number(step):
++            continue
++        for key, value in entry.items():
++            if key in keys and _finite_number(value):
++                points.setdefault(key, []).append((step, value))
++
++    panels = [panel for panel in candidates if any(key in points for key, _, _ in panel[2])]
++    if group not in PANELS:
++        panels = panels[:6]
++    if not panels:
++        return None
++
++    installed = {font.name for font in font_manager.fontManager.ttflist}
++    cjk_font = next((name for name in ("Microsoft YaHei", "Noto Sans CJK SC", "SimHei") if name in installed), None)
++    chinese = lang == "zh" and cjk_font is not None
++    family = cjk_font if chinese else "DejaVu Sans"
++    palette = ("#69dcff", "#ffbc74", "#b99aff", "#77e1b7")
++    columns = min(2, len(panels))
++    rows = math.ceil(len(panels) / columns)
++    figure = Figure(figsize=(8.8, 2.6 * rows), facecolor="#101f32", layout="constrained")
++    for i, (english, localized, metrics) in enumerate(panels, 1):
++        ax = figure.add_subplot(rows, columns, i, facecolor="#111f32")
++        ax.set_title(localized if chinese else english, loc="left", color="#ecf5ff",
++                     fontfamily=family, fontsize=12, fontweight="bold")
++        ax.grid(axis="y", color="#32455a", linewidth=0.65)
++        ax.set_axisbelow(True)
++        for spine in ax.spines.values():
++            spine.set_visible(False)
++        ax.tick_params(axis="both", colors="#abc1d7", labelsize=9, length=0)
++        ax.yaxis.get_offset_text().set_color("#abc1d7")
++        ax.xaxis.set_major_locator(MaxNLocator(nbins=5, integer=True, min_n_ticks=1))
++        ax.set_xlabel("训练步数" if chinese else "Step", color="#abc1d7", fontfamily=family, fontsize=9)
++        for index, (key, label_en, label_zh) in enumerate(metrics):
++            if key not in points:
++                continue
++            series = points[key]
++            if len(series) > 1400:
++                # Preserve real peaks and dips within buckets instead of averaging
++                # away spikes. First and last raw values are always retained.
++                width = math.ceil(len(series) / 600)
++                reduced = [series[0]]
++                for start in range(1, len(series) - 1, width):
++                    bucket = series[start : min(start + width, len(series) - 1)]
++                    indices = (min(range(len(bucket)), key=lambda j: bucket[j][1]),
++                               max(range(len(bucket)), key=lambda j: bucket[j][1]))
++                    reduced.extend(bucket[j] for j in sorted(set(indices)))
++                series = reduced + [series[-1]]
++            steps, values = zip(*series)
++            ax.plot(steps, values, color=palette[index], linewidth=1.8,
++                    marker="o" if len(steps) <= 40 else None, markersize=7 if len(steps) == 1 else 3,
++                    label=label_zh if chinese else label_en)
++        all_steps = {step for key, _, _ in metrics for step, _ in points.get(key, ())}
++        if len(all_steps) == 1:
++            step = next(iter(all_steps))
++            ax.set_xlim(step - 0.5, step + 0.5)
++            ax.set_xticks([step])
++        if len(metrics) > 1:
++            ax.legend(frameon=False, labelcolor="#d4e5f3", prop={"family": family, "size": 8})
++    return figure
+
+
+ def plot_loss(save_dictionary: str, keys: list[str] = ["loss"]) -> None:
+@@ -84,12 +145,13 @@ def plot_loss(save_dictionary: str, keys: list[str] = ["loss"]) -> None:
+             continue
+
+         plt.figure()
+-        plt.plot(steps, metrics, color="#1f77b4", alpha=0.4, label="original")
+-        plt.plot(steps, smooth(metrics), color="#1f77b4", label="smoothed")
+-        plt.title(f"training {key} of {save_dictionary}")
++        plt.plot(steps, metrics, color="#1f77b4", alpha=0.4, marker="o" if len(steps) == 1 else None, label="original")
++        plt.plot(steps, smooth(metrics), color="#1f77b4", marker="o" if len(steps) == 1 else None, label="smoothed")
++        plt.title(f"{key} · {os.path.basename(os.path.normpath(save_dictionary))}")
+         plt.xlabel("step")
+         plt.ylabel(key)
+         plt.legend()
+         figure_path = os.path.join(save_dictionary, "training_{}.png".format(key.replace("/", "_")))
+         plt.savefig(figure_path, format="png", dpi=100)
++        plt.close()
+         print("Figure saved at:", figure_path)
+diff --git a/src/llamafactory/hparams/parser.py b/src/llamafactory/hparams/parser.py
+index 7c8e3b3..96bb8c4 100644
+--- a/src/llamafactory/hparams/parser.py
++++ b/src/llamafactory/hparams/parser.py
+@@ -514,7 +514,10 @@ def get_train_args(args: dict[str, Any] | list[str] | None = None) -> _TRAIN_CLS
+     elif training_args.fp16:
+         model_args.compute_dtype = torch.float16
+
+-    model_args.device_map = {"": get_current_device()}
++    if training_args.use_cpu and model_args.compute_dtype is None:
++        model_args.compute_dtype = torch.float32
++
++    model_args.device_map = {"": torch.device("cpu") if training_args.use_cpu else get_current_device()}
+     model_args.model_max_length = data_args.cutoff_len
+     model_args.block_diag_attn = data_args.neat_packing
+     data_args.packing = data_args.packing if data_args.packing is not None else finetuning_args.stage == "pt"
+diff --git a/src/llamafactory/model/loader.py b/src/llamafactory/model/loader.py
+index 7a209ee..662d3eb 100644
+--- a/src/llamafactory/model/loader.py
++++ b/src/llamafactory/model/loader.py
+@@ -152,7 +152,9 @@ def load_model(
+     if model is None and not lazy_load:
+         init_kwargs["config"] = config
+         init_kwargs["pretrained_model_name_or_path"] = model_args.model_name_or_path
+-        init_kwargs["torch_dtype"] = "auto"
++        # On CPU, load the weights with the training precision even when the checkpoint was stored in BF16.
++        cpu_map = isinstance(model_args.device_map, dict) and str(model_args.device_map.get("")) == "cpu"
++        init_kwargs["torch_dtype"] = model_args.compute_dtype if cpu_map and is_trainable else "auto"
+
+         if model_args.mixture_of_depths == "load":
+             model = load_mod_pretrained_model(**init_kwargs)
+diff --git a/src/llamafactory/train/callbacks.py b/src/llamafactory/train/callbacks.py
+index b3826a7..589e349 100644
+--- a/src/llamafactory/train/callbacks.py
++++ b/src/llamafactory/train/callbacks.py
+@@ -14,6 +14,7 @@
+
+ import fnmatch
+ import json
++import math
+ import os
+ import signal
+ import sys
+@@ -32,6 +33,7 @@ from transformers.utils import SAFE_WEIGHTS_NAME, WEIGHTS_NAME
+ from typing_extensions import override
+
+ from ..extras import logging
++from ..extras.board_metrics import METRIC_KEYS
+ from ..extras.constants import TRAINER_LOG, V_HEAD_SAFE_WEIGHTS_NAME, V_HEAD_WEIGHTS_NAME
+ from ..extras.misc import get_peak_memory, is_env_enabled, is_torch_cuda_available, is_torch_npu_available, use_ray
+ from ..extras.packages import is_safetensors_available
+@@ -183,6 +185,7 @@ class LogCallback(TrainerCallback):
+         self.remaining_time = ""
+         self.thread_pool: Optional[ThreadPoolExecutor] = None
+         # Status
++        self._rate_anchor = None
+         self.aborted = False
+         self.do_train = False
+         # Web UI
+@@ -240,6 +243,9 @@ class LogCallback(TrainerCallback):
+         if args.should_save:
+             self.do_train = True
+             self._reset(max_steps=state.max_steps)
++            self._train_started = time.monotonic()
++            self._initial_tokens = state.num_input_tokens_seen or 0
++            self._rate_anchor = (self._train_started, state.global_step, state.num_input_tokens_seen or 0, 0)
+             self._create_thread_pool(output_dir=args.output_dir)
+
+     @override
+@@ -274,23 +280,56 @@ class LogCallback(TrainerCallback):
+             return
+
+         self._timing(cur_steps=state.global_step)
++        latest = state.log_history[-1]
+         logs = dict(
+             current_steps=self.cur_steps,
+             total_steps=self.max_steps,
+-            loss=state.log_history[-1].get("loss"),
+-            eval_loss=state.log_history[-1].get("eval_loss"),
+-            predict_loss=state.log_history[-1].get("predict_loss"),
+-            reward=state.log_history[-1].get("reward"),
+-            accuracy=state.log_history[-1].get("rewards/accuracies"),
+-            lr=state.log_history[-1].get("learning_rate"),
+-            epoch=state.log_history[-1].get("epoch"),
++            loss=latest.get("loss"),
++            eval_loss=latest.get("eval_loss"),
++            predict_loss=latest.get("predict_loss"),
++            reward=latest.get("reward"),
++            accuracy=latest.get("rewards/accuracies"),
++            lr=latest.get("learning_rate"),
++            epoch=latest.get("epoch"),
+             percentage=round(self.cur_steps / self.max_steps * 100, 2) if self.max_steps != 0 else 100,
+             elapsed_time=self.elapsed_time,
+             remaining_time=self.remaining_time,
+         )
+-        if state.num_input_tokens_seen:
+-            logs["throughput"] = round(state.num_input_tokens_seen / (time.time() - self.start_time), 2)
+-            logs["total_tokens"] = state.num_input_tokens_seen
++        # Only retain scalar metrics understood by the dashboard. Trainer-specific
++        # names are preserved so raw DPO scores cannot be confused with PPO rewards.
++        for key in METRIC_KEYS.intersection(latest):
++            value = latest[key]
++            if isinstance(value, (float, int)) and not isinstance(value, bool) and math.isfinite(value):
++                logs[key] = value
++
++        if self._rate_anchor is not None:
++            now = time.monotonic()
++            last_time, last_step, last_tokens, last_rollout = self._rate_anchor
++            delta = now - last_time
++            tokens = state.num_input_tokens_seen or 0
++            rollout = latest.get("rollout_tokens_total", last_rollout)
++            logs["elapsed_seconds"] = round(now - self._train_started, 3)
++            if tokens > 0:
++                logs["total_tokens"] = tokens
++                if tokens > self._initial_tokens and now > self._train_started:
++                    logs["throughput"] = (tokens - self._initial_tokens) / (now - self._train_started)
++            if delta > 0 and self.cur_steps > last_step:
++                logs["steps_per_second"] = (self.cur_steps - last_step) / delta
++                if tokens > last_tokens:
++                    logs["input_tokens_per_second"] = (tokens - last_tokens) / delta
++                if rollout > last_rollout:
++                    logs["rollout_tokens_per_second"] = (rollout - last_rollout) / delta
++                self._rate_anchor = (now, self.cur_steps, tokens, rollout)
++
++        device = getattr(args, "device", None)
++        if getattr(device, "type", None) == "cuda" and torch.cuda.is_available():
++            stats = torch.cuda.memory_stats(device)
++            for field, name in (
++                ("allocated_bytes.all.current", "gpu_allocated_gib"), ("reserved_bytes.all.current", "gpu_reserved_gib"),
++                ("allocated_bytes.all.peak", "gpu_peak_allocated_gib"), ("reserved_bytes.all.peak", "gpu_peak_reserved_gib"),
++            ):
++                if field in stats:
++                    logs[name] = stats[field] / 1024**3
+
+         if is_env_enabled("RECORD_VRAM"):
+             vram_allocated, vram_reserved = get_peak_memory()
+diff --git a/src/llamafactory/train/ppo/trainer.py b/src/llamafactory/train/ppo/trainer.py
+index eaa74bb..c0f4437 100644
+--- a/src/llamafactory/train/ppo/trainer.py
++++ b/src/llamafactory/train/ppo/trainer.py
+@@ -38,6 +38,7 @@ from trl.models.utils import unwrap_model_for_generation
+ from typing_extensions import override
+
+ from ...extras import logging
++from ...extras.board_metrics import PPO_STEP_KEYS
+ from ...extras.misc import AverageMeter, count_parameters, get_current_device, get_logits_processor, torch_gc
+ from ..callbacks import FixValueHeadModelCallback, SaveProcessorCallback
+ from ..trainer_utils import create_custom_optimizer, create_custom_scheduler
+@@ -240,6 +241,8 @@ class CustomPPOTrainer(PPOTrainer, Trainer):
+         dataiter = iter(self.dataloader)
+         loss_meter = AverageMeter()
+         reward_meter = AverageMeter()
++        diagnostic_meters = {key: AverageMeter() for key in PPO_STEP_KEYS}
++        rollout_tokens = 0
+         self.callback_handler.on_train_begin(self.args, self.state, self.control)
+
+         for step in tqdm(range(max_steps), disable=not self.is_local_process_zero()):
+@@ -270,6 +273,14 @@ class CustomPPOTrainer(PPOTrainer, Trainer):
+             self.tokenizer.padding_side = "left"  # restore padding side
+             loss_meter.update(float(stats["ppo/loss/total"]), n=len(rewards))
+             reward_meter.update(torch.stack(rewards).mean().item(), n=len(rewards))
++            for key, meter in diagnostic_meters.items():
++                value = stats.get(key)
++                if value is not None and math.isfinite(float(value)):
++                    meter.update(float(value), n=len(rewards))
++            # Report the local token count only for a single worker. Distributed
++            # workers may have different response lengths.
++            if self.accelerator.num_processes == 1:
++                rollout_tokens += sum(t.numel() for t in queries) + sum(t.numel() for t in responses)
+
+             if self.config.log_with is not None:
+                 try:
+@@ -289,12 +300,17 @@ class CustomPPOTrainer(PPOTrainer, Trainer):
+                     learning_rate=stats["ppo/learning_rate"],
+                     epoch=round(step / steps_in_epoch, 2),
+                 )
++                logs.update({key: meter.avg for key, meter in diagnostic_meters.items() if meter.count})
++                if self.accelerator.num_processes == 1:
++                    logs["rollout_tokens_total"] = rollout_tokens
+                 tqdm.write(str(logs))
+                 logs["step"] = step
+                 self.state.log_history.append(logs)
+                 self.callback_handler.on_log(self.args, self.state, self.control, logs)
+                 loss_meter.reset()
+                 reward_meter.reset()
++                for meter in diagnostic_meters.values():
++                    meter.reset()
+
+             if (step + 1) % self.args.save_steps == 0:  # save checkpoint
+                 self.save_model(
+diff --git a/src/llamafactory/train/rm/metric.py b/src/llamafactory/train/rm/metric.py
+index ae334cd..fd4957c 100644
+--- a/src/llamafactory/train/rm/metric.py
++++ b/src/llamafactory/train/rm/metric.py
+@@ -30,22 +30,28 @@ class ComputeAccuracy:
+
+     def _dump(self) -> dict[str, float] | None:
+         result = None
+-        if hasattr(self, "score_dict"):
+-            result = {k: float(np.mean(v)) for k, v in self.score_dict.items()}
+-
+-        self.score_dict = {"accuracy": []}
++        if self.count:
++            result = {"accuracy": self.correct / self.count}
++            if self.finite_count:
++                chosen = self.chosen_sum / self.finite_count
++                rejected = self.rejected_sum / self.finite_count
++                result.update(rm_chosen_score=chosen, rm_rejected_score=rejected, rm_score_margin=chosen - rejected)
++        self.count = self.correct = self.finite_count = 0
++        self.chosen_sum = self.rejected_sum = 0.0
+         return result
+
+     def __post_init__(self):
+-        self._dump()
++        self.count = self.correct = self.finite_count = 0
++        self.chosen_sum = self.rejected_sum = 0.0
+
+     def __call__(self, eval_preds: "EvalPrediction", compute_result: bool = True) -> dict[str, float] | None:
+-        chosen_scores, rejected_scores = numpify(eval_preds.predictions[0]), numpify(eval_preds.predictions[1])
+-        if not chosen_scores.shape:
+-            self.score_dict["accuracy"].append(chosen_scores > rejected_scores)
+-        else:
+-            for i in range(len(chosen_scores)):
+-                self.score_dict["accuracy"].append(chosen_scores[i] > rejected_scores[i])
+-
++        # Trainer already gathered the per-example scores and removed distributed padding.
++        chosen, rejected = (np.asarray(numpify(pred)).reshape(-1) for pred in eval_preds.predictions[:2])
++        self.count += chosen.size
++        self.correct += int(np.count_nonzero(chosen > rejected))
++        valid = np.isfinite(chosen) & np.isfinite(rejected)
++        self.finite_count += int(np.count_nonzero(valid))
++        self.chosen_sum += float(np.sum(chosen[valid], dtype=np.float64))
++        self.rejected_sum += float(np.sum(rejected[valid], dtype=np.float64))
+         if compute_result:
+             return self._dump()
+diff --git a/src/llamafactory/train/tuner.py b/src/llamafactory/train/tuner.py
+index 2079d84..d6b1951 100644
+--- a/src/llamafactory/train/tuner.py
++++ b/src/llamafactory/train/tuner.py
+@@ -39,9 +39,6 @@ from .callbacks import (
+     ReporterCallback,
+     TorchProfilerCallback,
+ )
+-from .dpo import run_dpo
+-from .kto import run_kto
+-from .ppo import run_ppo
+ from .pt import run_pt
+ from .rm import run_rm
+ from .sft import run_sft
+@@ -118,10 +115,16 @@ def _training_function(config: dict[str, Any]) -> None:
+     elif finetuning_args.stage == "rm":
+         run_rm(model_args, data_args, training_args, finetuning_args, callbacks)
+     elif finetuning_args.stage == "ppo":
++        from .ppo import run_ppo
++
+         run_ppo(model_args, data_args, training_args, finetuning_args, generating_args, callbacks)
+     elif finetuning_args.stage == "dpo":
++        from .dpo import run_dpo
++
+         run_dpo(model_args, data_args, training_args, finetuning_args, callbacks)
+     elif finetuning_args.stage == "kto":
++        from .kto import run_kto
++
+         run_kto(model_args, data_args, training_args, finetuning_args, callbacks)
+     else:
+         raise ValueError(f"Unknown task: {finetuning_args.stage}.")
+diff --git a/src/llamafactory/webui/common.py b/src/llamafactory/webui/common.py
+index cacf151..a2fc1df 100644
+--- a/src/llamafactory/webui/common.py
++++ b/src/llamafactory/webui/common.py
+@@ -170,6 +170,7 @@ def _clean_cmd(args: dict[str, Any]) -> dict[str, Any]:
+     r"""Remove args with NoneType or False or empty string value."""
+     no_skip_keys = [
+         "packing",
++        "dataloader_pin_memory",
+         "enable_thinking",
+         "use_reentrant_gc",
+         "double_quantization",
+diff --git a/src/llamafactory/webui/components/data.py b/src/llamafactory/webui/components/data.py
+index 8f27bd1..27dc3d2 100644
+--- a/src/llamafactory/webui/components/data.py
++++ b/src/llamafactory/webui/components/data.py
+@@ -14,10 +14,12 @@
+
+ import json
+ import os
++from html import escape
+ from typing import TYPE_CHECKING, Any
+
+ from ...extras.constants import DATA_CONFIG
+ from ...extras.packages import is_gradio_available
++from ..studio_widgets import pair_preview
+
+
+ if is_gradio_available():
+@@ -39,22 +41,27 @@ def next_page(page_index: int, total_num: int) -> int:
+     return page_index + 1 if (page_index + 1) * PAGE_SIZE < total_num else page_index
+
+
+-def can_preview(dataset_dir: str, dataset: list) -> "gr.Button":
+-    r"""Check if the dataset is a local dataset."""
++def _can_preview_dataset(dataset_dir: str, dataset: list) -> bool:
++    if not dataset:
++        return False
+     try:
+         with open(os.path.join(dataset_dir, DATA_CONFIG), encoding="utf-8") as f:
+             dataset_info = json.load(f)
+     except Exception:
+-        return gr.Button(interactive=False)
++        return False
+
+-    if len(dataset) == 0 or "file_name" not in dataset_info[dataset[0]]:
+-        return gr.Button(interactive=False)
++    if isinstance(dataset, str):
++        dataset = [dataset]
++    if "file_name" not in dataset_info.get(dataset[0], {}):
++        return False
+
+     data_path = os.path.join(dataset_dir, dataset_info[dataset[0]]["file_name"])
+-    if os.path.isfile(data_path) or (os.path.isdir(data_path) and os.listdir(data_path)):
+-        return gr.Button(interactive=True)
+-    else:
+-        return gr.Button(interactive=False)
++    return os.path.isfile(data_path) or (os.path.isdir(data_path) and bool(os.listdir(data_path)))
++
++
++def can_preview(dataset_dir: str, dataset: list) -> "gr.Button":
++    r"""Check if the dataset is a local dataset."""
++    return gr.Button(interactive=_can_preview_dataset(dataset_dir, dataset))
+
+
+ def _load_data_file(file_path: str) -> list[Any]:
+@@ -72,7 +79,8 @@ def get_preview(dataset_dir: str, dataset: list, page_index: int) -> tuple[int,
+     with open(os.path.join(dataset_dir, DATA_CONFIG), encoding="utf-8") as f:
+         dataset_info = json.load(f)
+
+-    data_path = os.path.join(dataset_dir, dataset_info[dataset[0]]["file_name"])
++    selected_name = dataset if isinstance(dataset, str) else dataset[0]
++    data_path = os.path.join(dataset_dir, dataset_info[selected_name]["file_name"])
+     if os.path.isfile(data_path):
+         data = _load_data_file(data_path)
+     else:
+@@ -83,32 +91,61 @@ def get_preview(dataset_dir: str, dataset: list, page_index: int) -> tuple[int,
+     return len(data), data[PAGE_SIZE * page_index : PAGE_SIZE * (page_index + 1)], gr.Column(visible=True)
+
+
++def _display_preview(dataset_dir: str, dataset: list, page_index: int) -> tuple:
++    count, rows, box = get_preview(dataset_dir, dataset, page_index)
++    comparison = pair_preview(rows, page_index * PAGE_SIZE)
++    if comparison:
++        return count, gr.update(value=None, visible=False), gr.update(value=comparison, visible=True), box
++    fields = ("teacher_prompt", "observed_state", "teacher_response")
++    if not rows or not all(isinstance(row, dict) and all(key in row for key in fields) for row in rows):
++        return count, gr.update(value=rows, visible=True), gr.update(value="", visible=False), box
++
++    sections = []
++    for number, row in enumerate(rows, start=page_index * PAGE_SIZE + 1):
++        simulated = row.get("source_type") == "synthetic" or row.get("synthetic") is True
++        title = "参考方案（模拟样本）" if simulated else "参考方案"
++        sections.append(f"<article><h3>样本 {number}</h3>")
++        for key, label in zip(fields, ("当轮提示词", "当时可见的状态", title)):
++            value = row[key]
++            if not isinstance(value, str):
++                value = json.dumps(value, ensure_ascii=False, indent=2)
++            sections.append(
++                f"<h4>{label}</h4><pre style='white-space:pre-wrap;overflow-wrap:anywhere;"
++                f"max-height:18rem;overflow:auto'>{escape(value)}</pre>"
++            )
++        sections.append("</article>")
++
++    return count, gr.update(value=None, visible=False), gr.update(value="".join(sections), visible=True), box
++
++
+ def create_preview_box(dataset_dir: "gr.Textbox", dataset: "gr.Dropdown") -> dict[str, "Component"]:
+-    data_preview_btn = gr.Button(interactive=False, scale=1)
++    initial_preview = _can_preview_dataset(dataset_dir.value, dataset.value)
++    data_preview_btn = gr.Button(interactive=initial_preview, scale=1)
+     with gr.Column(visible=False, elem_classes="modal-box") as preview_box:
+         with gr.Row():
+             preview_count = gr.Number(value=0, interactive=False, precision=0)
+             page_index = gr.Number(value=0, interactive=False, precision=0)
+
+-        with gr.Row():
++        with gr.Row(elem_classes="km-preview-controls"):
+             prev_btn = gr.Button()
+             next_btn = gr.Button()
+             close_btn = gr.Button()
+
+         with gr.Row():
+             preview_samples = gr.JSON()
++            teacher_preview = gr.HTML(visible=False)
+
++    preview_inputs = [dataset_dir, dataset, page_index]
++    preview_outputs = [preview_count, preview_samples, teacher_preview, preview_box]
+     dataset.change(can_preview, [dataset_dir, dataset], [data_preview_btn], queue=False).then(
+         lambda: 0, outputs=[page_index], queue=False
+     )
+-    data_preview_btn.click(
+-        get_preview, [dataset_dir, dataset, page_index], [preview_count, preview_samples, preview_box], queue=False
+-    )
++    data_preview_btn.click(_display_preview, preview_inputs, preview_outputs, queue=False)
+     prev_btn.click(prev_page, [page_index], [page_index], queue=False).then(
+-        get_preview, [dataset_dir, dataset, page_index], [preview_count, preview_samples, preview_box], queue=False
++        _display_preview, preview_inputs, preview_outputs, queue=False
+     )
+     next_btn.click(next_page, [page_index, preview_count], [page_index], queue=False).then(
+-        get_preview, [dataset_dir, dataset, page_index], [preview_count, preview_samples, preview_box], queue=False
++        _display_preview, preview_inputs, preview_outputs, queue=False
+     )
+     close_btn.click(lambda: gr.Column(visible=False), outputs=[preview_box], queue=False)
+     return dict(
+diff --git a/src/llamafactory/webui/components/top.py b/src/llamafactory/webui/components/top.py
+index 12275f1..de83b8d 100644
+--- a/src/llamafactory/webui/components/top.py
++++ b/src/llamafactory/webui/components/top.py
+@@ -15,10 +15,12 @@
+ from typing import TYPE_CHECKING
+
+ from ...data import TEMPLATES
+-from ...extras.constants import METHODS, SUPPORTED_MODELS
++from ...extras.constants import METHODS
+ from ...extras.misc import use_modelscope, use_openmind
+ from ...extras.packages import is_gradio_available
+-from ..common import save_config
++from ..common import load_config, save_config
++from ..form_locale import bit_choices
++from ..local_models import initial_local_model, local_model_info, local_model_paths, register_local_path
+ from ..control import can_quantize, can_quantize_to, check_template, get_model_info, list_checkpoints, switch_hub
+
+
+@@ -30,36 +32,62 @@ if TYPE_CHECKING:
+     from gradio.components import Component
+
+
+-def create_top() -> dict[str, "Component"]:
+-    with gr.Row():
+-        lang = gr.Dropdown(choices=["en", "ru", "zh", "ko", "ja"], value=None, scale=1)
+-        available_models = list(SUPPORTED_MODELS.keys()) + ["Custom"]
+-        model_name = gr.Dropdown(choices=available_models, value=None, scale=2)
+-        model_path = gr.Textbox(scale=2)
+-        default_hub = "modelscope" if use_modelscope() else "openmind" if use_openmind() else "huggingface"
+-        hub_name = gr.Dropdown(choices=["huggingface", "modelscope", "openmind"], value=default_hub, scale=2)
++def refresh_local_models(selected):
++    choices = list(local_model_paths())
++    if selected in choices:
++        return gr.Dropdown(choices=choices)
++    return gr.Dropdown(choices=choices, value=None)
++
++
++def add_local_model(path, language, hub_name):
++    if not path:
++        return gr.skip()
++    try:
++        models, selected = register_local_path(path, language, hub_name)
++    except ValueError as exc:
++        gr.Warning(str(exc))
++        return gr.skip()
++    return gr.Dropdown(choices=list(models), value=selected)
+
++
++def create_top() -> dict[str, "Component"]:
++    initial_language = load_config().get("lang") or "zh"
++    available_models = list(local_model_paths())
++    initial_model = initial_local_model()
++    initial_path, initial_template = local_model_info(initial_model)
+     with gr.Row():
++        model_name = gr.Dropdown(choices=available_models, value=initial_model, scale=2, elem_id="km-local-model")
+         finetuning_type = gr.Dropdown(choices=METHODS, value="lora", scale=1)
+-        checkpoint_path = gr.Dropdown(multiselect=True, allow_custom_value=True, scale=6)
++    model_path = gr.Textbox(value=initial_path, max_lines=2, elem_id="km-model-path")
++    checkpoint_path = gr.Dropdown(multiselect=True, allow_custom_value=True, elem_id="km-checkpoint-path")
+
+-    with gr.Row():
+-        quantization_bit = gr.Dropdown(choices=["none", "8", "4"], value="none", allow_custom_value=True)
+-        quantization_method = gr.Dropdown(choices=["bnb", "hqq", "eetq"], value="bnb")
+-        template = gr.Dropdown(choices=list(TEMPLATES.keys()), value="default")
+-        rope_scaling = gr.Dropdown(choices=["none", "linear", "dynamic", "yarn", "llama3"], value="none")
++    with gr.Accordion("模型高级选项", open=False, elem_id="km-model-advanced") as advanced_model_options:
++        with gr.Row():
++            lang = gr.Dropdown(choices=["en", "ru", "zh", "ko", "ja"], value=None)
++            default_hub = "modelscope" if use_modelscope() else "openmind" if use_openmind() else "huggingface"
++            hub_name = gr.Dropdown(choices=["huggingface", "modelscope", "openmind"], value=default_hub)
++        with gr.Row():
++            quantization_bit = gr.Dropdown(choices=bit_choices(["none", "8", "4"], initial_language),
++                                           value="none", allow_custom_value=True)
++            quantization_method = gr.Dropdown(choices=["bnb", "hqq", "eetq"], value="bnb")
++        with gr.Row():
++            template = gr.Dropdown(choices=list(TEMPLATES), value=initial_template)
++            rope_scaling = gr.Dropdown(choices=["none", "linear", "dynamic", "yarn", "llama3"], value="none")
+         booster = gr.Dropdown(choices=["auto", "flashattn2", "unsloth", "liger_kernel"], value="auto")
+
+     model_name.change(get_model_info, [model_name], [model_path, template], queue=False).then(
+         list_checkpoints, [model_name, finetuning_type], [checkpoint_path], queue=False
+     ).then(check_template, [lang, template])
+     model_name.input(save_config, inputs=[lang, hub_name, model_name], queue=False)
+-    model_path.input(save_config, inputs=[lang, hub_name, model_name, model_path], queue=False)
++    model_name.focus(refresh_local_models, [model_name], [model_name], queue=False)
++    gr.on([model_path.submit, model_path.blur], add_local_model, [model_path, lang, hub_name],
++          [model_name], queue=False)
+     finetuning_type.change(can_quantize, [finetuning_type], [quantization_bit], queue=False).then(
+         list_checkpoints, [model_name, finetuning_type], [checkpoint_path], queue=False
+     )
+     checkpoint_path.focus(list_checkpoints, [model_name, finetuning_type], [checkpoint_path], queue=False)
+-    quantization_method.change(can_quantize_to, [quantization_method], [quantization_bit], queue=False)
++    gr.on([quantization_method.change, lang.change], can_quantize_to,
++          [quantization_method, lang], quantization_bit, queue=False)
+     hub_name.change(switch_hub, inputs=[hub_name], queue=False).then(
+         get_model_info, [model_name], [model_path, template], queue=False
+     ).then(list_checkpoints, [model_name, finetuning_type], [checkpoint_path], queue=False).then(
+@@ -68,6 +96,7 @@ def create_top() -> dict[str, "Component"]:
+     hub_name.input(save_config, inputs=[lang, hub_name], queue=False)
+
+     return dict(
++        advanced_model_options=advanced_model_options,
+         lang=lang,
+         model_name=model_name,
+         model_path=model_path,
+diff --git a/src/llamafactory/webui/components/train.py b/src/llamafactory/webui/components/train.py
+index f1bc1ae..7b64fdc 100644
+--- a/src/llamafactory/webui/components/train.py
++++ b/src/llamafactory/webui/components/train.py
+@@ -12,15 +12,23 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+
++import json
++from pathlib import Path
+ from typing import TYPE_CHECKING
+
++import torch
+ from transformers.trainer_utils import SchedulerType
+
+-from ...extras.constants import TRAINING_STAGES
+-from ...extras.misc import get_device_count
++from ...extras.constants import DATA_CONFIG, TRAINING_STAGES
+ from ...extras.packages import is_gradio_available
++from .. import common
+ from ..common import DEFAULT_DATA_DIR
++from ..chart_history import chart_run_choices, show_run_metrics
+ from ..control import change_stage, list_checkpoints, list_config_paths, list_datasets, list_output_dirs
++from ..locales import ALERTS, LOCALES
++from ..dpo_bundle import PREFIX, import_bundle, inspect_bundle
++from ..studio_widgets import action_feedback, batches, bundle_root, bundle_summary, open_batch
++from ..training_device import cuda_supports_bf16, resolve_training_device
+ from .data import create_preview_box
+
+
+@@ -34,386 +42,562 @@ if TYPE_CHECKING:
+     from ..engine import Engine
+
+
+-def create_train_tab(engine: "Engine") -> dict[str, "Component"]:
+-    input_elems = engine.manager.get_base_elems()
+-    elem_dict = dict()
+-
+-    with gr.Row():
+-        stages = list(TRAINING_STAGES.keys())
+-        training_stage = gr.Dropdown(choices=stages, value=stages[0], scale=1)
+-        dataset_dir = gr.Textbox(value=DEFAULT_DATA_DIR, scale=1)
+-        dataset = gr.Dropdown(multiselect=True, allow_custom_value=True, scale=4)
+-        preview_elems = create_preview_box(dataset_dir, dataset)
+-
+-    input_elems.update({training_stage, dataset_dir, dataset})
+-    elem_dict.update(dict(training_stage=training_stage, dataset_dir=dataset_dir, dataset=dataset, **preview_elems))
+-
+-    with gr.Row():
+-        learning_rate = gr.Textbox(value="5e-5")
+-        num_train_epochs = gr.Textbox(value="3.0")
+-        max_grad_norm = gr.Textbox(value="1.0")
+-        max_samples = gr.Textbox(value="100000")
+-        compute_type = gr.Dropdown(choices=["bf16", "fp16", "fp32", "pure_bf16"], value="bf16")
+-
+-    input_elems.update({learning_rate, num_train_epochs, max_grad_norm, max_samples, compute_type})
+-    elem_dict.update(
+-        dict(
+-            learning_rate=learning_rate,
+-            num_train_epochs=num_train_epochs,
+-            max_grad_norm=max_grad_norm,
+-            max_samples=max_samples,
+-            compute_type=compute_type,
+-        )
++# The upstream stage value is saved in configurations and consumed by Runner.
++# The cards and substage controls are views of that one value.
++MODE_CHOICES = [
++    ("监督微调 SFT", "sft"),
++    ("直接偏好优化 DPO", "dpo"),
++    ("人类反馈强化学习 RLHF", "rlhf"),
++    ("其他训练方式", "other"),
++]
++STAGE_GROUPS = {
++    "sft": [("监督微调", "Supervised Fine-Tuning")],
++    "dpo": [("直接偏好优化", "DPO")],
++    "rlhf": [("奖励模型 RM", "Reward Modeling"), ("策略优化 PPO", "PPO")],
++    "other": [("KTO", "KTO"), ("预训练", "Pre-Training")],
++}
++STAGE_HELP = {
++    "Supervised Fine-Tuning": "SFT 使用指令与参考回答。",
++    "DPO": "DPO 比较同一输入的两份回答。请在训练前预览并核对偏好方向。",
++    "Reward Modeling": "奖励模型使用成对的偏好回答，学会为回答打分。",
++    "PPO": "PPO 使用输入提示与已训练的奖励模型。请在“训练设置”页的“RLHF”中选择奖励模型。",
++    "KTO": "KTO 使用带偏好标记的数据。",
++    "Pre-Training": "预训练使用连续文本。",
++}
++
++def has_empty_registry(directory: str) -> bool:
++    if not directory or directory == "ONLINE" or directory.startswith("REMOTE:"):
++        return False
++    try:
++        with (Path(directory) / DATA_CONFIG).open(encoding="utf-8-sig") as stream:
++            return json.load(stream) == {}
++    except (OSError, ValueError):
++        return False
++
++
++def select_mode(mode: str) -> str:
++    return STAGE_GROUPS[mode][0][1]
++
++
++def reflect_stage(stage: str):
++    mode = next(key for key, choices in STAGE_GROUPS.items() if any(s == stage for _, s in choices))
++    return (
++        gr.Radio(value=mode),
++        gr.Radio(choices=STAGE_GROUPS[mode], value=stage, visible=len(STAGE_GROUPS[mode]) > 1),
++        STAGE_HELP[stage],
+     )
+
+-    with gr.Row():
+-        cutoff_len = gr.Slider(minimum=4, maximum=131072, value=2048, step=1)
+-        batch_size = gr.Slider(minimum=1, maximum=1024, value=2, step=1)
+-        gradient_accumulation_steps = gr.Slider(minimum=1, maximum=1024, value=8, step=1)
+-        val_size = gr.Slider(minimum=0, maximum=1, value=0, step=0.001)
+-        lr_scheduler_type = gr.Dropdown(choices=[scheduler.value for scheduler in SchedulerType], value="cosine")
+-
+-    input_elems.update({cutoff_len, batch_size, gradient_accumulation_steps, val_size, lr_scheduler_type})
+-    elem_dict.update(
+-        dict(
+-            cutoff_len=cutoff_len,
+-            batch_size=batch_size,
+-            gradient_accumulation_steps=gradient_accumulation_steps,
+-            val_size=val_size,
+-            lr_scheduler_type=lr_scheduler_type,
+-        )
+-    )
+
+-    with gr.Accordion(open=False) as extra_tab:
+-        with gr.Row():
+-            logging_steps = gr.Slider(minimum=1, maximum=1000, value=5, step=5)
+-            save_steps = gr.Slider(minimum=10, maximum=5000, value=100, step=10)
+-            warmup_steps = gr.Slider(minimum=0, maximum=5000, value=0, step=1)
+-            neftune_alpha = gr.Slider(minimum=0, maximum=10, value=0, step=0.1)
+-            extra_args = gr.Textbox(value='{"optim": "adamw_torch"}')
+-
+-        with gr.Row():
+-            with gr.Column():
+-                packing = gr.Checkbox()
+-                neat_packing = gr.Checkbox()
+-
+-            with gr.Column():
+-                train_on_prompt = gr.Checkbox()
+-                mask_history = gr.Checkbox()
+-
+-            with gr.Column():
+-                resize_vocab = gr.Checkbox()
+-                use_llama_pro = gr.Checkbox()
+-
+-            with gr.Column():
+-                enable_thinking = gr.Checkbox(value=True)
+-                report_to = gr.Dropdown(
+-                    choices=["none", "wandb", "mlflow", "neptune", "tensorboard", "trackio", "all"],
+-                    value="none",
+-                    allow_custom_value=True,
++def describe_training_device(mode: str, precision: str, language: str) -> str:
++    language = language or "zh"
++    try:
++        device = resolve_training_device(mode)
++    except ValueError:
++        return ALERTS["train_cuda_unavailable"][language]
++
++    if device == "cpu":
++        key = "train_auto_cpu" if mode == "auto" else "train_cpu"
++        return ALERTS[key][language]
++    if precision in ("bf16", "pure_bf16"):
++        precision = "bf16" if cuda_supports_bf16() else "fp32"
++    return ALERTS["train_cuda"][language].format(precision=precision.upper())
++
++
++def create_training_settings():
++    """Build the editable controls once, shared with the training runner."""
++    elem_dict = {}
++    input_elems = set()
++    auto_device = resolve_training_device("auto")
++    with gr.Tabs(elem_id="km-settings-nav"):
++        with gr.Tab("基础参数"):
++            with gr.Row():
++                learning_rate = gr.Textbox(value="5e-5")
++                num_train_epochs = gr.Textbox(value="3.0")
++                max_grad_norm = gr.Textbox(value="1.0")
++                max_samples = gr.Textbox(value="100000")
++                compute_type = gr.Dropdown(choices=["bf16", "fp16", "fp32", "pure_bf16"], value="bf16" if auto_device == "cuda" and cuda_supports_bf16() else "fp32")
++
++            input_elems.update({learning_rate, num_train_epochs, max_grad_norm, max_samples, compute_type})
++            elem_dict.update(
++                dict(
++                    learning_rate=learning_rate,
++                    num_train_epochs=num_train_epochs,
++                    max_grad_norm=max_grad_norm,
++                    max_samples=max_samples,
++                    compute_type=compute_type,
+                 )
++            )
+
+-            with gr.Accordion("Trackio Settings", open=False):
+-                project = gr.Textbox(
+-                    value="huggingface",
+-                    label="Project Name",
+-                    info="Project name for experiment tracking (used by Trackio, W&B, etc.)",
++            with gr.Row():
++                cutoff_len = gr.Slider(minimum=4, maximum=131072, value=2048, step=1)
++                batch_size = gr.Slider(minimum=1, maximum=1024, value=2, step=1)
++                gradient_accumulation_steps = gr.Slider(minimum=1, maximum=1024, value=8, step=1)
++                val_size = gr.Slider(minimum=0, maximum=1, value=0, step=0.001)
++                lr_scheduler_type = gr.Dropdown(choices=[scheduler.value for scheduler in SchedulerType], value="cosine")
++
++            input_elems.update({cutoff_len, batch_size, gradient_accumulation_steps, val_size, lr_scheduler_type})
++            elem_dict.update(
++                dict(
++                    cutoff_len=cutoff_len,
++                    batch_size=batch_size,
++                    gradient_accumulation_steps=gradient_accumulation_steps,
++                    val_size=val_size,
++                    lr_scheduler_type=lr_scheduler_type,
+                 )
+-
+-                trackio_space_id = gr.Textbox(
+-                    value="trackio", label="Trackio Space ID", info="Hugging Face Space ID for Trackio deployment"
++            )
++
++            with gr.Accordion(open=False) as extra_tab:
++                with gr.Row():
++                    logging_steps = gr.Slider(minimum=1, maximum=1000, value=1 if auto_device == "cpu" else 5, step=1)
++                    save_steps = gr.Slider(minimum=10, maximum=5000, value=100, step=10)
++                    warmup_steps = gr.Slider(minimum=0, maximum=5000, value=0, step=1)
++                    neftune_alpha = gr.Slider(minimum=0, maximum=10, value=0, step=0.1)
++                    extra_args = gr.Textbox(value='{"optim": "adamw_torch"}')
++
++                with gr.Row():
++                    with gr.Column():
++                        packing = gr.Checkbox()
++                        neat_packing = gr.Checkbox()
++
++                    with gr.Column():
++                        train_on_prompt = gr.Checkbox()
++                        mask_history = gr.Checkbox()
++
++                    with gr.Column():
++                        resize_vocab = gr.Checkbox()
++                        use_llama_pro = gr.Checkbox()
++
++                    with gr.Column():
++                        enable_thinking = gr.Checkbox(value=True)
++                        report_to = gr.Dropdown(
++                            choices=["none", "wandb", "mlflow", "neptune", "tensorboard", "trackio", "all"],
++                            value="none",
++                            allow_custom_value=True,
++                        )
++
++                    with gr.Accordion("Trackio Settings", open=False):
++                        project = gr.Textbox(
++                            value="huggingface",
++                            label="Project Name",
++                            info="Project name for experiment tracking (used by Trackio, W&B, etc.)",
++                        )
++
++                        trackio_space_id = gr.Textbox(
++                            value="trackio", label="Trackio Space ID", info="Hugging Face Space ID for Trackio deployment"
++                        )
++
++                        hub_private_repo = gr.Checkbox(
++                            value=False, label="Private Repository", info="Make the Hugging Face repository private"
++                        )
++
++            input_elems.update(
++                {
++                    logging_steps,
++                    save_steps,
++                    warmup_steps,
++                    neftune_alpha,
++                    extra_args,
++                    packing,
++                    neat_packing,
++                    train_on_prompt,
++                    mask_history,
++                    resize_vocab,
++                    use_llama_pro,
++                    enable_thinking,
++                    report_to,
++                    project,
++                    trackio_space_id,
++                    hub_private_repo,
++                }
++            )
++            elem_dict.update(
++                dict(
++                    extra_tab=extra_tab,
++                    logging_steps=logging_steps,
++                    save_steps=save_steps,
++                    warmup_steps=warmup_steps,
++                    neftune_alpha=neftune_alpha,
++                    extra_args=extra_args,
++                    packing=packing,
++                    neat_packing=neat_packing,
++                    train_on_prompt=train_on_prompt,
++                    mask_history=mask_history,
++                    resize_vocab=resize_vocab,
++                    use_llama_pro=use_llama_pro,
++                    enable_thinking=enable_thinking,
++                    report_to=report_to,
++                    project=project,
++                    trackio_space_id=trackio_space_id,
++                    hub_private_repo=hub_private_repo,
+                 )
+-
+-                hub_private_repo = gr.Checkbox(
+-                    value=False, label="Private Repository", info="Make the Hugging Face repository private"
++            )
++        with gr.Tab("微调方法"):
++            with gr.Accordion(open=True) as lora_tab:
++                with gr.Row():
++                    lora_rank = gr.Slider(minimum=1, maximum=1024, value=8, step=1)
++                    lora_alpha = gr.Slider(minimum=1, maximum=2048, value=16, step=1)
++                    lora_dropout = gr.Slider(minimum=0, maximum=1, value=0, step=0.01)
++                    loraplus_lr_ratio = gr.Slider(minimum=0, maximum=64, value=0, step=0.01)
++                    create_new_adapter = gr.Checkbox()
++
++                with gr.Row():
++                    use_rslora = gr.Checkbox()
++                    use_dora = gr.Checkbox()
++                    use_pissa = gr.Checkbox()
++                    lora_target = gr.Textbox(scale=2)
++                    additional_target = gr.Textbox(scale=2)
++
++            input_elems.update(
++                {
++                    lora_rank,
++                    lora_alpha,
++                    lora_dropout,
++                    loraplus_lr_ratio,
++                    create_new_adapter,
++                    use_rslora,
++                    use_dora,
++                    use_pissa,
++                    lora_target,
++                    additional_target,
++                }
++            )
++            elem_dict.update(
++                dict(
++                    lora_tab=lora_tab,
++                    lora_rank=lora_rank,
++                    lora_alpha=lora_alpha,
++                    lora_dropout=lora_dropout,
++                    loraplus_lr_ratio=loraplus_lr_ratio,
++                    create_new_adapter=create_new_adapter,
++                    use_rslora=use_rslora,
++                    use_dora=use_dora,
++                    use_pissa=use_pissa,
++                    lora_target=lora_target,
++                    additional_target=additional_target,
++                )
++            )
++
++            with gr.Accordion(open=False) as freeze_tab:
++                with gr.Row():
++                    freeze_trainable_layers = gr.Slider(minimum=-128, maximum=128, value=2, step=1)
++                    freeze_trainable_modules = gr.Textbox(value="all")
++                    freeze_extra_modules = gr.Textbox()
++
++            input_elems.update({freeze_trainable_layers, freeze_trainable_modules, freeze_extra_modules})
++            elem_dict.update(
++                dict(
++                    freeze_tab=freeze_tab,
++                    freeze_trainable_layers=freeze_trainable_layers,
++                    freeze_trainable_modules=freeze_trainable_modules,
++                    freeze_extra_modules=freeze_extra_modules,
++                )
++            )
++        with gr.Tab("RLHF"):
++            with gr.Accordion(open=True) as rlhf_tab:
++                with gr.Row():
++                    pref_beta = gr.Slider(minimum=0, maximum=1, value=0.1, step=0.01)
++                    pref_ftx = gr.Slider(minimum=0, maximum=10, value=0, step=0.01)
++                    pref_loss = gr.Dropdown(choices=["sigmoid", "hinge", "ipo", "kto_pair", "orpo", "simpo"], value="sigmoid")
++                    reward_model = gr.Dropdown(multiselect=True, max_choices=1, allow_custom_value=True)
++                    with gr.Column():
++                        ppo_score_norm = gr.Checkbox()
++                        ppo_whiten_rewards = gr.Checkbox()
++
++            input_elems.update({pref_beta, pref_ftx, pref_loss, reward_model, ppo_score_norm, ppo_whiten_rewards})
++            elem_dict.update(
++                dict(
++                    rlhf_tab=rlhf_tab,
++                    pref_beta=pref_beta,
++                    pref_ftx=pref_ftx,
++                    pref_loss=pref_loss,
++                    reward_model=reward_model,
++                    ppo_score_norm=ppo_score_norm,
++                    ppo_whiten_rewards=ppo_whiten_rewards,
++                )
++            )
++        with gr.Tab("优化器"):
++            with gr.Column(elem_id="km-advanced-grid"):
++                with gr.Accordion(open=False) as galore_tab:
++                    with gr.Row():
++                        use_galore = gr.Checkbox()
++                        galore_rank = gr.Slider(minimum=1, maximum=1024, value=16, step=1)
++                        galore_update_interval = gr.Slider(minimum=1, maximum=2048, value=200, step=1)
++                        galore_scale = gr.Slider(minimum=0, maximum=100, value=2.0, step=0.1)
++                        galore_target = gr.Textbox(value="all")
++
++                input_elems.update({use_galore, galore_rank, galore_update_interval, galore_scale, galore_target})
++                elem_dict.update(
++                    dict(
++                        galore_tab=galore_tab,
++                        use_galore=use_galore,
++                        galore_rank=galore_rank,
++                        galore_update_interval=galore_update_interval,
++                        galore_scale=galore_scale,
++                        galore_target=galore_target,
++                    )
+                 )
+
+-    input_elems.update(
+-        {
+-            logging_steps,
+-            save_steps,
+-            warmup_steps,
+-            neftune_alpha,
+-            extra_args,
+-            packing,
+-            neat_packing,
+-            train_on_prompt,
+-            mask_history,
+-            resize_vocab,
+-            use_llama_pro,
+-            enable_thinking,
+-            report_to,
+-            project,
+-            trackio_space_id,
+-            hub_private_repo,
+-        }
+-    )
+-    elem_dict.update(
+-        dict(
+-            extra_tab=extra_tab,
+-            logging_steps=logging_steps,
+-            save_steps=save_steps,
+-            warmup_steps=warmup_steps,
+-            neftune_alpha=neftune_alpha,
+-            extra_args=extra_args,
+-            packing=packing,
+-            neat_packing=neat_packing,
+-            train_on_prompt=train_on_prompt,
+-            mask_history=mask_history,
+-            resize_vocab=resize_vocab,
+-            use_llama_pro=use_llama_pro,
+-            enable_thinking=enable_thinking,
+-            report_to=report_to,
+-            project=project,
+-            trackio_space_id=trackio_space_id,
+-            hub_private_repo=hub_private_repo,
+-        )
+-    )
+-
+-    with gr.Accordion(open=False) as freeze_tab:
+-        with gr.Row():
+-            freeze_trainable_layers = gr.Slider(minimum=-128, maximum=128, value=2, step=1)
+-            freeze_trainable_modules = gr.Textbox(value="all")
+-            freeze_extra_modules = gr.Textbox()
+-
+-    input_elems.update({freeze_trainable_layers, freeze_trainable_modules, freeze_extra_modules})
+-    elem_dict.update(
+-        dict(
+-            freeze_tab=freeze_tab,
+-            freeze_trainable_layers=freeze_trainable_layers,
+-            freeze_trainable_modules=freeze_trainable_modules,
+-            freeze_extra_modules=freeze_extra_modules,
+-        )
+-    )
+-
+-    with gr.Accordion(open=False) as lora_tab:
+-        with gr.Row():
+-            lora_rank = gr.Slider(minimum=1, maximum=1024, value=8, step=1)
+-            lora_alpha = gr.Slider(minimum=1, maximum=2048, value=16, step=1)
+-            lora_dropout = gr.Slider(minimum=0, maximum=1, value=0, step=0.01)
+-            loraplus_lr_ratio = gr.Slider(minimum=0, maximum=64, value=0, step=0.01)
+-            create_new_adapter = gr.Checkbox()
+-
+-        with gr.Row():
+-            use_rslora = gr.Checkbox()
+-            use_dora = gr.Checkbox()
+-            use_pissa = gr.Checkbox()
+-            lora_target = gr.Textbox(scale=2)
+-            additional_target = gr.Textbox(scale=2)
+-
+-    input_elems.update(
+-        {
+-            lora_rank,
+-            lora_alpha,
+-            lora_dropout,
+-            loraplus_lr_ratio,
+-            create_new_adapter,
+-            use_rslora,
+-            use_dora,
+-            use_pissa,
+-            lora_target,
+-            additional_target,
+-        }
+-    )
+-    elem_dict.update(
+-        dict(
+-            lora_tab=lora_tab,
+-            lora_rank=lora_rank,
+-            lora_alpha=lora_alpha,
+-            lora_dropout=lora_dropout,
+-            loraplus_lr_ratio=loraplus_lr_ratio,
+-            create_new_adapter=create_new_adapter,
+-            use_rslora=use_rslora,
+-            use_dora=use_dora,
+-            use_pissa=use_pissa,
+-            lora_target=lora_target,
+-            additional_target=additional_target,
+-        )
+-    )
+-
+-    with gr.Accordion(open=False) as rlhf_tab:
+-        with gr.Row():
+-            pref_beta = gr.Slider(minimum=0, maximum=1, value=0.1, step=0.01)
+-            pref_ftx = gr.Slider(minimum=0, maximum=10, value=0, step=0.01)
+-            pref_loss = gr.Dropdown(choices=["sigmoid", "hinge", "ipo", "kto_pair", "orpo", "simpo"], value="sigmoid")
+-            reward_model = gr.Dropdown(multiselect=True, allow_custom_value=True)
+-            with gr.Column():
+-                ppo_score_norm = gr.Checkbox()
+-                ppo_whiten_rewards = gr.Checkbox()
+-
+-    input_elems.update({pref_beta, pref_ftx, pref_loss, reward_model, ppo_score_norm, ppo_whiten_rewards})
+-    elem_dict.update(
+-        dict(
+-            rlhf_tab=rlhf_tab,
+-            pref_beta=pref_beta,
+-            pref_ftx=pref_ftx,
+-            pref_loss=pref_loss,
+-            reward_model=reward_model,
+-            ppo_score_norm=ppo_score_norm,
+-            ppo_whiten_rewards=ppo_whiten_rewards,
+-        )
+-    )
+-
+-    with gr.Accordion(open=False) as mm_tab:
+-        with gr.Row():
+-            freeze_vision_tower = gr.Checkbox(value=True)
+-            freeze_multi_modal_projector = gr.Checkbox(value=True)
+-            freeze_language_model = gr.Checkbox(value=False)
+-
+-        with gr.Row():
+-            image_max_pixels = gr.Textbox(value="768*768")
+-            image_min_pixels = gr.Textbox(value="32*32")
+-            video_max_pixels = gr.Textbox(value="256*256")
+-            video_min_pixels = gr.Textbox(value="16*16")
+-
+-    input_elems.update(
+-        {
+-            freeze_vision_tower,
+-            freeze_multi_modal_projector,
+-            freeze_language_model,
+-            image_max_pixels,
+-            image_min_pixels,
+-            video_max_pixels,
+-            video_min_pixels,
+-        }
+-    )
+-    elem_dict.update(
+-        dict(
+-            mm_tab=mm_tab,
+-            freeze_vision_tower=freeze_vision_tower,
+-            freeze_multi_modal_projector=freeze_multi_modal_projector,
+-            freeze_language_model=freeze_language_model,
+-            image_max_pixels=image_max_pixels,
+-            image_min_pixels=image_min_pixels,
+-            video_max_pixels=video_max_pixels,
+-            video_min_pixels=video_min_pixels,
+-        )
+-    )
+-
+-    with gr.Accordion(open=False) as galore_tab:
+-        with gr.Row():
+-            use_galore = gr.Checkbox()
+-            galore_rank = gr.Slider(minimum=1, maximum=1024, value=16, step=1)
+-            galore_update_interval = gr.Slider(minimum=1, maximum=2048, value=200, step=1)
+-            galore_scale = gr.Slider(minimum=0, maximum=100, value=2.0, step=0.1)
+-            galore_target = gr.Textbox(value="all")
+-
+-    input_elems.update({use_galore, galore_rank, galore_update_interval, galore_scale, galore_target})
+-    elem_dict.update(
+-        dict(
+-            galore_tab=galore_tab,
+-            use_galore=use_galore,
+-            galore_rank=galore_rank,
+-            galore_update_interval=galore_update_interval,
+-            galore_scale=galore_scale,
+-            galore_target=galore_target,
+-        )
+-    )
+-
+-    with gr.Accordion(open=False) as apollo_tab:
+-        with gr.Row():
+-            use_apollo = gr.Checkbox()
+-            apollo_rank = gr.Slider(minimum=1, maximum=1024, value=16, step=1)
+-            apollo_update_interval = gr.Slider(minimum=1, maximum=2048, value=200, step=1)
+-            apollo_scale = gr.Slider(minimum=0, maximum=100, value=32.0, step=0.1)
+-            apollo_target = gr.Textbox(value="all")
+-
+-    input_elems.update({use_apollo, apollo_rank, apollo_update_interval, apollo_scale, apollo_target})
+-    elem_dict.update(
+-        dict(
+-            apollo_tab=apollo_tab,
+-            use_apollo=use_apollo,
+-            apollo_rank=apollo_rank,
+-            apollo_update_interval=apollo_update_interval,
+-            apollo_scale=apollo_scale,
+-            apollo_target=apollo_target,
+-        )
+-    )
+-
+-    with gr.Accordion(open=False) as badam_tab:
+-        with gr.Row():
+-            use_badam = gr.Checkbox()
+-            badam_mode = gr.Dropdown(choices=["layer", "ratio"], value="layer")
+-            badam_switch_mode = gr.Dropdown(choices=["ascending", "descending", "random", "fixed"], value="ascending")
+-            badam_switch_interval = gr.Slider(minimum=1, maximum=1024, value=50, step=1)
+-            badam_update_ratio = gr.Slider(minimum=0, maximum=1, value=0.05, step=0.01)
+-
+-    input_elems.update({use_badam, badam_mode, badam_switch_mode, badam_switch_interval, badam_update_ratio})
+-    elem_dict.update(
+-        dict(
+-            badam_tab=badam_tab,
+-            use_badam=use_badam,
+-            badam_mode=badam_mode,
+-            badam_switch_mode=badam_switch_mode,
+-            badam_switch_interval=badam_switch_interval,
+-            badam_update_ratio=badam_update_ratio,
+-        )
+-    )
+-
+-    with gr.Accordion(open=False) as swanlab_tab:
+-        with gr.Row():
+-            use_swanlab = gr.Checkbox()
+-            swanlab_project = gr.Textbox(value="llamafactory")
+-            swanlab_run_name = gr.Textbox()
+-            swanlab_workspace = gr.Textbox()
+-            swanlab_api_key = gr.Textbox()
+-            swanlab_mode = gr.Dropdown(choices=["cloud", "local"], value="cloud")
+-            swanlab_link = gr.Markdown(visible=False)
+-
+-    input_elems.update(
+-        {
+-            use_swanlab,
+-            swanlab_project,
+-            swanlab_run_name,
+-            swanlab_workspace,
+-            swanlab_api_key,
+-            swanlab_mode,
+-            swanlab_link,
+-        }
+-    )
+-    elem_dict.update(
+-        dict(
+-            swanlab_tab=swanlab_tab,
+-            use_swanlab=use_swanlab,
+-            swanlab_project=swanlab_project,
+-            swanlab_run_name=swanlab_run_name,
+-            swanlab_workspace=swanlab_workspace,
+-            swanlab_api_key=swanlab_api_key,
+-            swanlab_mode=swanlab_mode,
+-            swanlab_link=swanlab_link,
+-        )
+-    )
+-
+-    with gr.Row():
+-        cmd_preview_btn = gr.Button()
+-        arg_save_btn = gr.Button()
+-        arg_load_btn = gr.Button()
+-        start_btn = gr.Button(variant="primary")
+-        stop_btn = gr.Button(variant="stop")
++                with gr.Accordion(open=False) as apollo_tab:
++                    with gr.Row():
++                        use_apollo = gr.Checkbox()
++                        apollo_rank = gr.Slider(minimum=1, maximum=1024, value=16, step=1)
++                        apollo_update_interval = gr.Slider(minimum=1, maximum=2048, value=200, step=1)
++                        apollo_scale = gr.Slider(minimum=0, maximum=100, value=32.0, step=0.1)
++                        apollo_target = gr.Textbox(value="all")
++
++                input_elems.update({use_apollo, apollo_rank, apollo_update_interval, apollo_scale, apollo_target})
++                elem_dict.update(
++                    dict(
++                        apollo_tab=apollo_tab,
++                        use_apollo=use_apollo,
++                        apollo_rank=apollo_rank,
++                        apollo_update_interval=apollo_update_interval,
++                        apollo_scale=apollo_scale,
++                        apollo_target=apollo_target,
++                    )
++                )
+
+-    with gr.Row():
+-        with gr.Column(scale=3):
++                with gr.Accordion(open=False) as badam_tab:
++                    with gr.Row():
++                        use_badam = gr.Checkbox()
++                        badam_mode = gr.Dropdown(choices=["layer", "ratio"], value="layer")
++                        badam_switch_mode = gr.Dropdown(choices=["ascending", "descending", "random", "fixed"], value="ascending")
++                        badam_switch_interval = gr.Slider(minimum=1, maximum=1024, value=50, step=1)
++                        badam_update_ratio = gr.Slider(minimum=0, maximum=1, value=0.05, step=0.01)
++
++                input_elems.update({use_badam, badam_mode, badam_switch_mode, badam_switch_interval, badam_update_ratio})
++                elem_dict.update(
++                    dict(
++                        badam_tab=badam_tab,
++                        use_badam=use_badam,
++                        badam_mode=badam_mode,
++                        badam_switch_mode=badam_switch_mode,
++                        badam_switch_interval=badam_switch_interval,
++                        badam_update_ratio=badam_update_ratio,
++                    )
++                )
++        with gr.Tab("记录与多模态"):
++            with gr.Accordion(open=False) as swanlab_tab:
++                with gr.Row():
++                    use_swanlab = gr.Checkbox()
++                    swanlab_project = gr.Textbox(value="llamafactory")
++                    swanlab_run_name = gr.Textbox()
++                    swanlab_workspace = gr.Textbox()
++                    swanlab_api_key = gr.Textbox()
++                    swanlab_mode = gr.Dropdown(choices=["cloud", "local"], value="cloud")
++                    swanlab_link = gr.Markdown(visible=False)
++
++            input_elems.update(
++                {
++                    use_swanlab,
++                    swanlab_project,
++                    swanlab_run_name,
++                    swanlab_workspace,
++                    swanlab_api_key,
++                    swanlab_mode,
++                    swanlab_link,
++                }
++            )
++            elem_dict.update(
++                dict(
++                    swanlab_tab=swanlab_tab,
++                    use_swanlab=use_swanlab,
++                    swanlab_project=swanlab_project,
++                    swanlab_run_name=swanlab_run_name,
++                    swanlab_workspace=swanlab_workspace,
++                    swanlab_api_key=swanlab_api_key,
++                    swanlab_mode=swanlab_mode,
++                    swanlab_link=swanlab_link,
++                )
++            )
++
++            with gr.Accordion(open=False) as mm_tab:
++                with gr.Row():
++                    freeze_vision_tower = gr.Checkbox(value=True)
++                    freeze_multi_modal_projector = gr.Checkbox(value=True)
++                    freeze_language_model = gr.Checkbox(value=False)
++
++                with gr.Row():
++                    image_max_pixels = gr.Textbox(value="768*768")
++                    image_min_pixels = gr.Textbox(value="32*32")
++                    video_max_pixels = gr.Textbox(value="256*256")
++                    video_min_pixels = gr.Textbox(value="16*16")
++
++            input_elems.update(
++                {
++                    freeze_vision_tower,
++                    freeze_multi_modal_projector,
++                    freeze_language_model,
++                    image_max_pixels,
++                    image_min_pixels,
++                    video_max_pixels,
++                    video_min_pixels,
++                }
++            )
++            elem_dict.update(
++                dict(
++                    mm_tab=mm_tab,
++                    freeze_vision_tower=freeze_vision_tower,
++                    freeze_multi_modal_projector=freeze_multi_modal_projector,
++                    freeze_language_model=freeze_language_model,
++                    image_max_pixels=image_max_pixels,
++                    image_min_pixels=image_min_pixels,
++                    video_max_pixels=video_max_pixels,
++                    video_min_pixels=video_min_pixels,
++                )
++            )
++        with gr.Tab("保存与设备"):
+             with gr.Row():
+                 current_time = gr.Textbox(visible=False, interactive=False)
+                 output_dir = gr.Dropdown(allow_custom_value=True)
+                 config_path = gr.Dropdown(allow_custom_value=True)
+
+             with gr.Row():
+-                device_count = gr.Textbox(value=str(get_device_count() or 1), interactive=False)
++                device_count = gr.Textbox(value=str(torch.cuda.device_count() if auto_device == "cuda" else 0), interactive=False)
+                 ds_stage = gr.Dropdown(choices=["none", "2", "3"], value="none")
+                 ds_offload = gr.Checkbox()
+
+-            with gr.Row():
+-                resume_btn = gr.Checkbox(visible=False, interactive=False)
+-                progress_bar = gr.Slider(visible=False, interactive=False)
++    input_elems.update({output_dir, config_path, ds_stage, ds_offload})
++    elem_dict.update(current_time=current_time, output_dir=output_dir, config_path=config_path,
++                     device_count=device_count, ds_stage=ds_stage, ds_offload=ds_offload)
++    return input_elems, elem_dict
++
++
++def saved_training_logs():
++    root = Path(common.DEFAULT_SAVE_DIR)
++    records = [path for path in root.glob("*/*/*/running_log.txt") if path.is_file()]
++    records.sort(key=lambda path: path.stat().st_mtime_ns, reverse=True)
++    return {path.parent.relative_to(root).as_posix(): path for path in records}
++
++
++def training_log_choices():
++    return [("本页面实时日志", "live"), *[(name, name) for name in saved_training_logs()]]
++
++
++def refresh_saved_training_log(source):
++    live = source == "live"
++    if live:
++        return gr.Column(visible=True), gr.Column(visible=False), "", ""
++    path = saved_training_logs().get(source)
++    if path is None:
++        return gr.Column(visible=False), gr.Column(visible=True), "所选记录当前不可用。", ""
++    with path.open("rb") as stream:
++        stream.seek(max(0, path.stat().st_size - 30000))
++        content = stream.read().decode("utf-8", errors="replace")
++    return gr.Column(visible=False), gr.Column(visible=True), f"已保存训练记录 · {source}", content
++
++
++def load_workbench_batch(file_or_name, stage, upload=False):
++    if stage != "DPO":
++        raise gr.Error("请先切换到直接偏好优化 DPO。")
++    try:
++        directory = import_bundle(file_or_name, bundle_root()) if upload else open_batch(file_or_name)
++    except ValueError as exc:
++        raise gr.Error(str(exc)) from exc
++    return (str(directory), gr.update(choices=["dpo_train"], value=["dpo_train"]),
++            gr.update(choices=batches(), value=directory.name), gr.update(visible=False))
++
++
++def show_batch_status(directory, stage, last_ratio, ratio):
++    info = None
++    try:
++        if stage == "DPO":
++            info = inspect_bundle(directory)
++        description = bundle_summary(info)
++    except ValueError as exc:
++        from html import escape
++        description = f'<p class="km-warning">{escape(str(exc))}</p>'
++    if info:
++        return description, gr.update(value=0, interactive=False), ratio if last_ratio is None else last_ratio
++    if last_ratio is not None:
++        return description, gr.update(value=last_ratio, interactive=True), None
++    return description, gr.skip(), None
++
++
++def switch_stage(stage, directory):
++    selection, packing = change_stage(stage)
++    managed = directory and Path(directory).name.startswith(PREFIX) and Path(directory).parent == bundle_root()
++    if stage != "DPO" and managed:
++        return (gr.update(choices=[], value=[]), packing, DEFAULT_DATA_DIR, gr.update(visible=False),
++                gr.update(value=None))
++    return (gr.update(choices=[], value=selection), packing, gr.skip(), gr.update(visible=stage == "DPO"),
++            gr.update(value=None))
++
++
++def create_train_tab(engine: "Engine", settings=None, log_components=None) -> dict[str, "Component"]:
++    setting_inputs, setting_components = settings if settings is not None else create_training_settings()
++    input_elems = engine.manager.get_base_elems() | setting_inputs
++    elem_dict = dict(setting_components)
++    current_time, output_dir, config_path, packing, reward_model, swanlab_link = (
++        setting_components[name] for name in ("current_time", "output_dir", "config_path", "packing", "reward_model", "swanlab_link")
++    )
+
+-            with gr.Row():
+-                output_box = gr.Markdown()
++    training_stage = gr.Dropdown(choices=list(TRAINING_STAGES), value="Supervised Fine-Tuning", visible=False)
++    mode = gr.Radio(choices=MODE_CHOICES, value="sft", label="训练方式", elem_id="km-stage-selector")
++    detail = gr.Radio(choices=STAGE_GROUPS["sft"], value="Supervised Fine-Tuning", label="训练子阶段",
++                      visible=False, elem_id="km-mode-detail")
++
++    with gr.Row(equal_height=False, elem_id="km-overview"):
++        with gr.Column(scale=5, min_width=300, elem_classes=["km-panel"], elem_id="km-data-panel"):
++            gr.HTML("<h2 class='km-section-heading'>训练数据</h2>", container=False)
++            language = common.load_config().get("lang") or "zh"
++            training_device = gr.Radio(**LOCALES["training_device"][language], value="auto",
++                                       elem_id="km-training-device")
++            compute_type = setting_components["compute_type"]
++            device_status = gr.Markdown(describe_training_device("auto", compute_type.value, language),
++                                        elem_id="km-training-device-status")
++            with gr.Column(visible=False, elem_id="km-bundle-panel") as bundle_panel:
++                with gr.Row(equal_height=True):
++                    package = gr.UploadButton("导入训练包 ZIP", file_types=[".zip"], type="filepath",
++                                              elem_id="km-bundle-upload", min_width=115, scale=2)
++                    batch_select = gr.Dropdown(choices=batches(), value=None, label="已有批次",
++                                               show_label=True, min_width=125, scale=3, interactive=True)
++                batch_status = gr.HTML(bundle_summary(None), container=False, elem_id="km-bundle-status")
++                previous_ratio = gr.State(None)
++            dataset_dir = gr.Textbox(label="数据集目录", value=DEFAULT_DATA_DIR, elem_id="km-training-data-dir")
++            initial_demo = getattr(common, "DEFAULT_DEMO_DATASET", None)
++            initial_selection = [initial_demo] if initial_demo else []
++            dataset = gr.Dropdown(label="数据集", choices=initial_selection, value=initial_selection,
++                                  multiselect=True, allow_custom_value=True)
++            empty_registry = gr.Markdown("当前目录还没有登记数据集。", visible=has_empty_registry(DEFAULT_DATA_DIR),
++                                         elem_id="km-empty-registry")
++            stage_help = gr.Markdown(STAGE_HELP["Supervised Fine-Tuning"], elem_id="km-stage-help")
++            preview_elems = create_preview_box(dataset_dir, dataset)
++
++        with gr.Column(scale=7, min_width=320, elem_classes=["km-panel"], elem_id="km-monitor"):
++            gr.HTML("<h2 class='km-section-heading'>训练监测</h2>", container=False)
++            chart_source = gr.State(None)
++            chart_run = gr.Dropdown(choices=chart_run_choices(), value="auto", label="曲线来源",
++                                    elem_id="km-chart-run", interactive=True)
++            chart_caption = gr.Markdown(elem_id="km-chart-caption")
++            metric_group = gr.Radio(
++                choices=[("概览", "all"), ("质量与损失", "quality"), ("偏好与奖励", "preference"),
++                         ("策略诊断", "policy"), ("速度与资源", "performance")],
++                value="all", label="指标分组", elem_id="km-metric-group",
++            )
++            loss_viewer = gr.Plot(label="训练指标曲线", show_label=False, container=False, elem_id="km-live-plot")
++            missing_group = gr.Markdown(visible=False, elem_id="km-no-metrics")
++            progress_bar = gr.Slider(visible=False, interactive=False)
++            feedback = gr.HTML(value="", elem_id="km-action-feedback", container=False)
++
++    input_elems.update({training_stage, training_device, dataset_dir, dataset})
++    elem_dict.update(dict(training_stage=training_stage, training_device=training_device, dataset_dir=dataset_dir,
++                          dataset=dataset, **preview_elems))
++
++    with gr.Row(elem_id="km-actions"):
++        start_btn = gr.Button(variant="primary")
++        stop_btn = gr.Button(variant="stop")
++        cmd_preview_btn = gr.Button()
++        arg_save_btn = gr.Button()
++        arg_load_btn = gr.Button()
+
+-        with gr.Column(scale=1):
+-            loss_viewer = gr.Plot()
++    if log_components is None:
++        with gr.Column(elem_id="km-train-log"):
++            resume_btn = gr.Checkbox(visible=False, interactive=False)
++            output_box = gr.Markdown()
++    else:
++        resume_btn, output_box, log_source = log_components
+
+-    input_elems.update({output_dir, config_path, ds_stage, ds_offload})
+     elem_dict.update(
+         dict(
+             cmd_preview_btn=cmd_preview_btn,
+@@ -421,20 +605,20 @@ def create_train_tab(engine: "Engine") -> dict[str, "Component"]:
+             arg_load_btn=arg_load_btn,
+             start_btn=start_btn,
+             stop_btn=stop_btn,
+-            current_time=current_time,
+-            output_dir=output_dir,
+-            config_path=config_path,
+-            device_count=device_count,
+-            ds_stage=ds_stage,
+-            ds_offload=ds_offload,
+             resume_btn=resume_btn,
+             progress_bar=progress_bar,
+             output_box=output_box,
+             loss_viewer=loss_viewer,
++            chart_source=chart_source,
+         )
+     )
+-    output_elems = [output_box, progress_bar, loss_viewer, swanlab_link]
++    output_elems = [output_box, progress_bar, chart_source, swanlab_link]
++    output_box.change(action_feedback, inputs=output_box, outputs=feedback,
++                      queue=False, show_progress="hidden", trigger_mode="always_last")
+
++    if log_components is not None:
++        gr.on([start_btn.click, cmd_preview_btn.click, arg_save_btn.click, arg_load_btn.click],
++              lambda: "live", outputs=log_source, queue=False, show_progress="hidden")
+     cmd_preview_btn.click(engine.runner.preview_train, input_elems, output_elems, concurrency_limit=None)
+     start_btn.click(engine.runner.run_train, input_elems, output_elems)
+     stop_btn.click(engine.runner.set_abort)
+@@ -449,8 +633,33 @@ def create_train_tab(engine: "Engine") -> dict[str, "Component"]:
+         engine.runner.load_args, [lang, config_path], list(input_elems) + [output_box], concurrency_limit=None
+     )
+
++    gr.on([training_device.change, compute_type.change, lang.change], describe_training_device,
++          [training_device, compute_type, lang], device_status, queue=False, show_progress="hidden",
++          trigger_mode="always_last")
++    chart_run.focus(lambda: gr.Dropdown(choices=chart_run_choices()), outputs=chart_run, queue=False)
++    gr.on(fn=show_run_metrics, inputs=[chart_source, chart_run, metric_group, lang],
++          outputs=[loss_viewer, missing_group, chart_caption], show_progress="hidden", trigger_mode="always_last")
++    mode.input(select_mode, mode, training_stage, queue=False)
++    detail.input(lambda value: value, detail, training_stage, queue=False)
++    training_stage.change(reflect_stage, training_stage, [mode, detail, stage_help], queue=False)
++    gr.on([dataset_dir.blur, dataset_dir.submit, dataset.focus],
++          lambda directory: gr.Markdown(visible=has_empty_registry(directory)),
++          dataset_dir, empty_registry, queue=False, show_progress="hidden")
++    dataset_dir.input(lambda: gr.Dropdown(choices=[], value=[]), outputs=dataset, queue=False)
+     dataset.focus(list_datasets, [dataset_dir, training_stage], [dataset], queue=False)
+-    training_stage.change(change_stage, [training_stage], [dataset, packing], queue=False)
++    training_stage.change(switch_stage, [training_stage, dataset_dir],
++                          [dataset, packing, dataset_dir, bundle_panel, batch_select], queue=False)
++    package_outputs = [dataset_dir, dataset, batch_select, empty_registry]
++    package.upload(lambda path, stage: load_workbench_batch(path, stage, upload=True),
++                   [package, training_stage], package_outputs, show_progress="minimal")
++    batch_select.focus(lambda: gr.update(choices=batches()), outputs=batch_select, queue=False)
++    batch_select.input(load_workbench_batch, [batch_select, training_stage], package_outputs,
++                       show_progress="minimal")
++    dataset_dir.input(lambda: gr.update(value=None), outputs=batch_select, queue=False)
++    val_size = setting_components["val_size"]
++    gr.on([dataset_dir.change, training_stage.change], show_batch_status,
++          [dataset_dir, training_stage, previous_ratio, val_size], [batch_status, val_size, previous_ratio],
++          queue=False, show_progress="hidden", trigger_mode="always_last")
+     reward_model.focus(list_checkpoints, [model_name, finetuning_type], [reward_model], queue=False)
+     model_name.change(list_output_dirs, [model_name, finetuning_type, current_time], [output_dir], queue=False)
+     finetuning_type.change(list_output_dirs, [model_name, finetuning_type, current_time], [output_dir], queue=False)
+diff --git a/src/llamafactory/webui/control.py b/src/llamafactory/webui/control.py
+index ec99f40..6f02130 100644
+--- a/src/llamafactory/webui/control.py
++++ b/src/llamafactory/webui/control.py
+@@ -13,9 +13,12 @@
+ # limitations under the License.
+
+ import json
++import math
+ import os
++from functools import lru_cache
+ from typing import Any
+
++from transformers.trainer import TRAINER_STATE_NAME
+ from transformers.trainer_utils import get_last_checkpoint
+
+ from ..extras.constants import (
+@@ -31,7 +34,10 @@ from ..extras.packages import is_gradio_available, is_matplotlib_available
+ from ..extras.ploting import gen_loss_plot
+ from ..model import QuantizationMethod
+ from .common import DEFAULT_CONFIG_DIR, DEFAULT_DATA_DIR, get_model_path, get_save_dir, get_template, load_dataset_info
++from .form_locale import bit_choices
++from .dpo_bundle import inspect_bundle
+ from .locales import ALERTS
++from .local_models import local_model_info
+
+
+ if is_gradio_available():
+@@ -59,7 +65,7 @@ def can_quantize(finetuning_type: str) -> "gr.Dropdown":
+         return gr.Dropdown(interactive=True)
+
+
+-def can_quantize_to(quantization_method: str) -> "gr.Dropdown":
++def can_quantize_to(quantization_method: str, language: str = "zh") -> "gr.Dropdown":
+     r"""Get the available quantization bits.
+
+     Inputs: top.quantization_method
+@@ -72,7 +78,7 @@ def can_quantize_to(quantization_method: str) -> "gr.Dropdown":
+     elif quantization_method == QuantizationMethod.EETQ:
+         available_bits = ["none", "8"]
+
+-    return gr.Dropdown(choices=available_bits)
++    return gr.Dropdown(choices=bit_choices(available_bits, language))
+
+
+ def change_stage(training_stage: str = list(TRAINING_STAGES.keys())[0]) -> tuple[list[str], bool]:
+@@ -90,7 +96,7 @@ def get_model_info(model_name: str) -> tuple[str, str]:
+     Inputs: top.model_name
+     Outputs: top.model_path, top.template
+     """
+-    return get_model_path(model_name), get_template(model_name)
++    return local_model_info(model_name)
+
+
+ def check_template(lang: str, template: str) -> None:
+@@ -104,7 +110,74 @@ def check_template(lang: str, template: str) -> None:
+         gr.Warning(ALERTS["warn_no_instruct"][lang])
+
+
+-def get_trainer_info(lang: str, output_path: os.PathLike, do_train: bool) -> tuple[str, "gr.Slider", dict[str, Any]]:
++def metric_source(output_dir):
++    # Web UI jobs stream JSONL. CLI jobs may only save Trainer's final history.
++    for name in (TRAINER_LOG, TRAINER_STATE_NAME):
++        path = os.path.join(output_dir, name)
++        try:
++            stat = os.stat(path)
++        except FileNotFoundError:
++            continue
++        if stat.st_size:
++            return (path, stat.st_size, stat.st_mtime_ns)
++    return (os.path.join(output_dir, TRAINER_LOG), 0, 0)
++
++
++
++@lru_cache(maxsize=4)
++def read_metric_log(path, size, modified):
++    # Keyed by file revision so monitor and chart share one read per update.
++    records = []
++    try:
++        with open(path, encoding="utf-8", errors="replace") as stream:
++            if os.path.basename(path) == TRAINER_STATE_NAME:
++                # The writer can be saving the final JSON when the dashboard polls.
++                try:
++                    state = json.load(stream)
++                except ValueError:
++                    return records
++                history = state.get("log_history") if isinstance(state, dict) else None
++                if not isinstance(history, list):
++                    return records
++                aliases = {"step": "current_steps", "learning_rate": "lr",
++                           "num_input_tokens_seen": "total_tokens", "train_runtime": "elapsed_seconds",
++                           "train_tokens_per_second": "throughput", "rewards/accuracies": "accuracy"}
++                for entry in history:
++                    if isinstance(entry, dict) and "step" in entry:
++                        records.append({aliases.get(key, key): value for key, value in entry.items()})
++                return records
++            for line in stream:
++                try:
++                    entry = json.loads(line)
++                except ValueError:
++                    continue
++                if isinstance(entry, dict):
++                    records.append(entry)
++    except FileNotFoundError:
++        pass
++    return records
++
++
++def render_metric_group(source, group, lang):
++    records = read_metric_log(*source) if source and source[1] else ()
++    localized = lang == "zh"
++    figure = None
++    if not source:
++        message = ("开始训练或选择一条训练记录即可查看指标。" if localized else
++                   "Start training or select a saved run to view metrics.")
++    elif not records:
++        message = ("等待首条训练指标。训练器按配置的日志间隔写入优化步数和损失。"
++                   if localized else "Waiting for the first metric at the configured logging interval.")
++    elif not is_matplotlib_available():
++        message = "绘制曲线需要 Matplotlib。" if localized else "Matplotlib is required to draw these charts."
++    else:
++        figure = gen_loss_plot(records, lang, group)
++        message = ("这份日志没有记录当前分组的指标，可以切换到“概览”。" if localized else
++                   "No metrics for this group in the selected log. Try Overview.")
++    return gr.Plot(value=figure, visible=figure is not None), gr.Markdown(value=message, visible=figure is None)
++
++
++def get_trainer_info(lang: str, output_path: os.PathLike, do_train: bool, *, include_plot: bool = True) -> tuple[str, "gr.Slider", dict[str, Any]]:
+     r"""Get training infomation for monitor.
+
+     If do_train is True:
+@@ -123,26 +196,22 @@ def get_trainer_info(lang: str, output_path: os.PathLike, do_train: bool) -> tup
+         with open(running_log_path, encoding="utf-8") as f:
+             running_log = "```\n" + f.read()[-20000:] + "\n```\n"  # avoid lengthy log
+
+-    trainer_log_path = os.path.join(output_path, TRAINER_LOG)
+-    if os.path.isfile(trainer_log_path):
+-        trainer_log: list[dict[str, Any]] = []
+-        with open(trainer_log_path, encoding="utf-8") as f:
+-            for line in f:
+-                trainer_log.append(json.loads(line))
+-
+-        if len(trainer_log) != 0:
+-            latest_log = trainer_log[-1]
+-            percentage = latest_log["percentage"]
++    source = metric_source(output_path)
++    trainer_log = read_metric_log(*source) if source[1] else ()
++    for entry in reversed(trainer_log):
++        step, total, pct = (entry.get(key) for key in ("current_steps", "total_steps", "percentage"))
++        if type(step) is int and type(total) is int and type(pct) in (int, float) and math.isfinite(pct):
+             label = "Running {:d}/{:d}: {} < {}".format(
+-                latest_log["current_steps"],
+-                latest_log["total_steps"],
+-                latest_log["elapsed_time"],
+-                latest_log["remaining_time"],
++                step, total, entry.get("elapsed_time", "—"), entry.get("remaining_time", "—")
+             )
+-            running_progress = gr.Slider(label=label, value=percentage, visible=True)
++            running_progress = gr.Slider(label=label, value=min(100, max(0, pct)), visible=True)
++            break
+
+-            if do_train and is_matplotlib_available():
+-                running_info["loss_viewer"] = gr.Plot(gen_loss_plot(trainer_log))
++    if do_train:
++        running_info["chart_source"] = source
++    if do_train and include_plot and is_matplotlib_available():
++        # Explicitly clear metrics from the previous run while the new one warms up.
++        running_info["loss_viewer"] = gr.Plot(value=gen_loss_plot(trainer_log, lang))
+
+     swanlab_config_path = os.path.join(output_path, SWANLAB_CONFIG)
+     if os.path.isfile(swanlab_config_path):
+@@ -203,6 +272,13 @@ def list_datasets(dataset_dir: str = None, training_stage: str = list(TRAINING_S
+     dataset_info = load_dataset_info(dataset_dir if dataset_dir is not None else DEFAULT_DATA_DIR)
+     ranking = TRAINING_STAGES[training_stage] in STAGES_USE_PAIR_DATA
+     datasets = [k for k, v in dataset_info.items() if v.get("ranking", False) == ranking]
++    if ranking:
++        try:
++            if inspect_bundle(dataset_dir):
++                datasets = ["dpo_train"]
++        except ValueError as exc:
++            gr.Warning(str(exc))
++            return gr.Dropdown(choices=[], value=[])
+     return gr.Dropdown(choices=datasets)
+
+
+diff --git a/src/llamafactory/webui/engine.py b/src/llamafactory/webui/engine.py
+index eb1aa44..ec5378d 100644
+--- a/src/llamafactory/webui/engine.py
++++ b/src/llamafactory/webui/engine.py
+@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
+ from .chatter import WebChatModel
+ from .common import create_ds_config, get_time, load_config
+ from .locales import LOCALES
++from .local_models import initial_local_model, local_model_paths
+ from .manager import Manager
+ from .runner import Runner
+
+@@ -49,7 +50,7 @@ class Engine:
+     def resume(self):
+         r"""Get the initial value of gradio components and restores training status if necessary."""
+         user_config = load_config() if not self.demo_mode else {}  # do not use config in demo mode
+-        lang = user_config.get("lang") or "en"
++        lang = user_config.get("lang") or "zh"
+         init_dict = {"top.lang": {"value": lang}, "infer.chat_box": {"visible": self.chatter.loaded}}
+
+         if not self.pure_chat:
+@@ -62,8 +63,7 @@ class Engine:
+             init_dict["eval.output_dir"] = {"value": f"eval_{current_time}"}
+             init_dict["infer.mm_box"] = {"visible": False}
+
+-            if user_config.get("last_model", None):
+-                init_dict["top.model_name"] = {"value": user_config["last_model"]}
++            init_dict["top.model_name"] = {"choices": list(local_model_paths()), "value": initial_local_model()}
+
+         yield self._update_component(init_dict)
+
+diff --git a/src/llamafactory/webui/interface.py b/src/llamafactory/webui/interface.py
+index 1cb989b..55bd590 100644
+--- a/src/llamafactory/webui/interface.py
++++ b/src/llamafactory/webui/interface.py
+@@ -14,10 +14,11 @@
+
+ import os
+ import platform
++from pathlib import Path
+
+ from ..extras.misc import fix_proxy, is_env_enabled
+ from ..extras.packages import is_gradio_available
+-from .common import save_config
++from .common import load_config, save_config
+ from .components import (
+     create_chat_box,
+     create_eval_tab,
+@@ -27,6 +28,10 @@ from .components import (
+     create_top,
+     create_train_tab,
+ )
++from .components.train import create_training_settings, refresh_saved_training_log, training_log_choices
++from .form_locale import initialize_form_language
++from .studio_widgets import facts
++from .training_device import resolve_training_device
+ from .css import CSS
+ from .engine import Engine
+
+@@ -37,32 +42,83 @@ if is_gradio_available():
+
+ def create_ui(demo_mode: bool = False) -> "gr.Blocks":
+     engine = Engine(demo_mode=demo_mode, pure_chat=False)
+-    hostname = os.getenv("HOSTNAME", os.getenv("COMPUTERNAME", platform.node())).split(".")[0]
+-
+-    with gr.Blocks(title=f"LLaMA Factory ({hostname})", css=CSS) as demo:
+-        title = gr.HTML()
+-        subtitle = gr.HTML()
++    assets = Path(__file__).resolve().parent
++    skin = (assets / "kongming.css").read_text(encoding="utf-8-sig")
++    heading = (assets / "kongming_header.html").read_text(encoding="utf-8-sig")
++    with gr.Blocks(title="孔明智能体训练", css=CSS, head='<meta name="google" content="notranslate"><style>' + skin + "</style>", fill_width=True, analytics_enabled=False) as demo:
++        brand = gr.HTML(value=heading, elem_id="km-brand", container=False, show_label=False)
+         if demo_mode:
+             gr.DuplicateButton(value="Duplicate Space for private use", elem_classes="duplicate-button")
+-
+-        engine.manager.add_elems("head", {"title": title, "subtitle": subtitle})
+-        engine.manager.add_elems("top", create_top())
+-        lang: gr.Dropdown = engine.manager.get_elem_by_id("top.lang")
+-
+-        with gr.Tab("Train"):
+-            engine.manager.add_elems("train", create_train_tab(engine))
+-
+-        with gr.Tab("Evaluate & Predict"):
+-            engine.manager.add_elems("eval", create_eval_tab(engine))
+-
+-        with gr.Tab("Chat"):
+-            engine.manager.add_elems("infer", create_infer_tab(engine))
+-
++        with gr.Row(equal_height=False, elem_id="km-studio-shell"):
++            with gr.Column(scale=1, min_width=300, elem_id="km-config-rail"):
++                with gr.Column(min_width=0, elem_id="km-model-settings"):
++                    gr.HTML("<h2 class='km-fixed-heading'>模型与运行配置</h2>", container=False)
++                    engine.manager.add_elems("top", create_top())
++            with gr.Column(scale=3, min_width=550, elem_id="km-task-pane"):
++                with gr.Tabs(elem_id="km-primary-nav"):
++                    train_tab = gr.Tab("训练", id="train", elem_id="km-train-tab")
++                    with gr.Tab("训练设置", id="settings", elem_id="km-settings-page") as settings_tab:
++                        training_settings = create_training_settings()
++                    with gr.Tab("训练日志", id="logs", elem_id="km-log-page") as log_tab:
++                        log_choices = training_log_choices()
++                        initial_log = log_choices[1][1] if len(log_choices) > 1 else "live"
++                        log_source = gr.Dropdown(choices=log_choices, value=initial_log, label="日志来源",
++                                                 elem_id="km-log-source")
++                        with gr.Column(visible=initial_log == "live", elem_id="km-train-log") as log_current:
++                            log_resume = gr.Checkbox(visible=False, interactive=False)
++                            log_output = gr.Markdown()
++                        with gr.Column(visible=initial_log != "live", elem_id="km-saved-log") as log_saved:
++                            log_caption = gr.Markdown()
++                            saved_log_output = gr.Code(language=None, interactive=False, lines=24,
++                                                       label="日志内容")
++                        log_timer = gr.Timer(2, active=False)
++                        log_outputs = [log_current, log_saved, log_caption, saved_log_output]
++                        gr.on(fn=refresh_saved_training_log, inputs=log_source, outputs=log_outputs,
++                              queue=False, show_progress="hidden")
++                        log_timer.tick(refresh_saved_training_log, inputs=log_source, outputs=log_outputs,
++                                       queue=False, show_progress="hidden")
++                        log_source.focus(lambda: gr.Dropdown(choices=training_log_choices()),
++                                         outputs=log_source, queue=False)
++                    with train_tab:
++                        engine.manager.add_elems(
++                            "train", create_train_tab(engine, training_settings, (log_resume, log_output, log_source))
++                        )
++                    with gr.Tab("评估与预测", id="eval") as eval_tab:
++                        engine.manager.add_elems("eval", create_eval_tab(engine))
++                    with gr.Tab("对话", id="chat") as chat_tab:
++                        engine.manager.add_elems("infer", create_infer_tab(engine))
++                    if not demo_mode:
++                        with gr.Tab("模型导出", id="export") as export_tab:
++                            engine.manager.add_elems("export", create_export_tab(engine))
++
++        def summary(stage, batch, steps, cutoff, device):
++            try:
++                device = resolve_training_device(device).upper()
++            except ValueError:
++                device = "不可用"
++            return facts(heading, stage, batch, steps, cutoff, device)
++
++        fact_inputs = [engine.manager.get_elem_by_id("train." + key) for key in
++                       ("training_stage", "batch_size", "gradient_accumulation_steps", "cutoff_len", "training_device")]
++        gr.on(fn=summary, inputs=fact_inputs, outputs=brand, queue=False,
++              trigger_mode="always_last", show_progress="hidden")
++
++        log_tab.select(lambda: gr.Timer(active=True), outputs=log_timer, queue=False).then(
++            refresh_saved_training_log, inputs=log_source, outputs=log_outputs, queue=False,
++            show_progress="hidden"
++        )
++        other_tabs = [train_tab, settings_tab, eval_tab, chat_tab]
+         if not demo_mode:
+-            with gr.Tab("Export"):
+-                engine.manager.add_elems("export", create_export_tab(engine))
+-
++            other_tabs.append(export_tab)
++        gr.on([tab.select for tab in other_tabs], lambda: gr.Timer(active=False),
++              outputs=log_timer, queue=False, show_progress="hidden")
++
++        # Nested tabs can measure zero width when the parent was hidden during a resize.
++        settings_tab.select(fn=None, inputs=None, outputs=None, queue=False,
++                            js="() => { requestAnimationFrame(() => requestAnimationFrame(() => window.dispatchEvent(new Event('resize')))); }")
++        lang = engine.manager.get_elem_by_id("top.lang")
+         engine.manager.add_elems("footer", create_footer())
++        initialize_form_language(engine.manager, load_config().get("lang") or "zh")
+         demo.load(engine.resume, outputs=engine.manager.get_elem_list(), concurrency_limit=None)
+         lang.change(engine.change_lang, [lang], engine.manager.get_elem_list(), queue=False)
+         lang.input(save_config, inputs=[lang], queue=False)
+@@ -94,7 +150,7 @@ def run_web_ui() -> None:
+     server_name = os.getenv("GRADIO_SERVER_NAME", "[::]" if gradio_ipv6 else "0.0.0.0")
+     print("Visit http://ip:port for Web UI, e.g., http://127.0.0.1:7860")
+     fix_proxy(ipv6_enabled=gradio_ipv6)
+-    create_ui().queue().launch(share=gradio_share, server_name=server_name, inbrowser=True)
++    create_ui().queue().launch(share=gradio_share, server_name=server_name, inbrowser=os.getenv("KM_OPEN_BROWSER", "1") != "0", show_api=False)
+
+
+ def run_web_demo() -> None:
+@@ -104,3 +160,4 @@ def run_web_demo() -> None:
+     print("Visit http://ip:port for Web UI, e.g., http://127.0.0.1:7860")
+     fix_proxy(ipv6_enabled=gradio_ipv6)
+     create_web_demo().queue().launch(share=gradio_share, server_name=server_name, inbrowser=True)
++
+diff --git a/src/llamafactory/webui/locales.py b/src/llamafactory/webui/locales.py
+index 06e64e4..c736a47 100644
+--- a/src/llamafactory/webui/locales.py
++++ b/src/llamafactory/webui/locales.py
+@@ -72,6 +72,13 @@ LOCALES = {
+             ),
+         },
+     },
++    "advanced_model_options": {
++        "zh": {"label": "模型高级选项"},
++        "en": {"label": "Advanced model options"},
++        "ru": {"label": "Дополнительные параметры модели"},
++        "ko": {"label": "고급 모델 옵션"},
++        "ja": {"label": "モデルの詳細設定"},
++    },
+     "lang": {
+         "en": {
+             "label": "Language",
+@@ -80,7 +87,7 @@ LOCALES = {
+             "label": "Язык",
+         },
+         "zh": {
+-            "label": "语言",
++            "label": "界面语言",
+         },
+         "ko": {
+             "label": "언어",
+@@ -92,15 +99,15 @@ LOCALES = {
+     "model_name": {
+         "en": {
+             "label": "Model name",
+-            "info": "Input the initial name to search for the model.",
++            "info": "Models with complete local weights.",
+         },
+         "ru": {
+             "label": "Название модели",
+             "info": "Введите начальное имя для поиска модели.",
+         },
+         "zh": {
+-            "label": "模型名称",
+-            "info": "输入首单词以检索模型。",
++            "label": "本地模型",
++            "info": "显示本机已找到完整权重的模型。",
+         },
+         "ko": {
+             "label": "모델 이름",
+@@ -114,15 +121,15 @@ LOCALES = {
+     "model_path": {
+         "en": {
+             "label": "Model path",
+-            "info": "Path to pretrained model or model identifier from Hugging Face.",
++            "info": "Enter a downloaded model directory and press Enter to register it.",
+         },
+         "ru": {
+             "label": "Путь к модели",
+             "info": "Путь к предварительно обученной модели или идентификатор модели от Hugging Face.",
+         },
+         "zh": {
+-            "label": "模型路径",
+-            "info": "本地模型的文件路径或 Hugging Face 的模型标识符。",
++            "label": "本地模型目录",
++            "info": "填写已下载模型的完整目录，按回车添加。",
+         },
+         "ko": {
+             "label": "모델 경로",
+@@ -143,8 +150,8 @@ LOCALES = {
+             "info": "Выберите источник загрузки модели.",
+         },
+         "zh": {
+-            "label": "模型下载源",
+-            "info": "选择模型下载源。（网络受限环境推荐使用 ModelScope）",
++            "label": "模型下载来源",
++            "info": "使用在线模型时，从此来源下载。",
+         },
+         "ko": {
+             "label": "모델 다운로드 소스",
+@@ -163,7 +170,7 @@ LOCALES = {
+             "label": "Метод дообучения",
+         },
+         "zh": {
+-            "label": "微调方法",
++            "label": "微调方式",
+         },
+         "ko": {
+             "label": "파인튜닝 방법",
+@@ -180,7 +187,8 @@ LOCALES = {
+             "label": "Путь контрольной точки",
+         },
+         "zh": {
+-            "label": "检查点路径",
++            "label": "检查点或适配器",
++            "info": "从已有权重继续训练时选择。",
+         },
+         "ko": {
+             "label": "체크포인트 경로",
+@@ -199,8 +207,8 @@ LOCALES = {
+             "info": "Включить квантование (QLoRA).",
+         },
+         "zh": {
+-            "label": "量化等级",
+-            "info": "启用量化（QLoRA）。",
++            "label": "量化位数",
++            "info": "加载模型时使用的权重量化位数。",
+         },
+         "ko": {
+             "label": "양자화 비트",
+@@ -221,8 +229,8 @@ LOCALES = {
+             "info": "Алгоритм квантования, который следует использовать.",
+         },
+         "zh": {
+-            "label": "量化方法",
+-            "info": "使用的量化算法。",
++            "label": "量化算法",
++            "info": "仅在启用量化后生效。",
+         },
+         "ko": {
+             "label": "양자화 방법",
+@@ -244,7 +252,7 @@ LOCALES = {
+         },
+         "zh": {
+             "label": "对话模板",
+-            "info": "构建提示词时使用的模板。",
++            "info": "控制提示词与对话轮次的编码格式。",
+         },
+         "ko": {
+             "label": "채팅 템플릿",
+@@ -264,10 +272,10 @@ LOCALES = {
+             "label": "Масштабирование RoPE",
+             "info": "Метод масштабирования RoPE для использования.",
+         },
+-        "zh": {"label": "RoPE 插值方法", "info": "RoPE 插值时使用的方法。"},
++        "zh": {"label": "RoPE 位置编码缩放", "info": "扩展上下文时使用的缩放方式。"},
+         "ko": {
+-            "label": "RoPE 스케일링",
+-            "info": "사용할 RoPE 스케일링 방법.",
++            "label": "RoPE 位置编码缩放",
++            "info": "扩展上下文时使用的缩放方式。",
+         },
+         "ja": {
+             "label": "RoPE スケーリング",
+@@ -283,10 +291,10 @@ LOCALES = {
+             "label": "Ускоритель",
+             "info": "Подход, используемый для ускорения обучения.",
+         },
+-        "zh": {"label": "加速方式", "info": "使用的加速方法。"},
++        "zh": {"label": "加速实现", "info": "自动选择或指定可用的加速库。"},
+         "ko": {
+-            "label": "부스터",
+-            "info": "훈련 속도를 향상시키기 위해 사용된 접근 방식.",
++            "label": "加速实现",
++            "info": "自动选择或指定可用的加速库。",
+         },
+         "ja": {
+             "label": "ブースター",
+@@ -325,8 +333,8 @@ LOCALES = {
+             "info": "Путь к директории данных.",
+         },
+         "zh": {
+-            "label": "数据路径",
+-            "info": "数据文件夹的路径。",
++            "label": "数据集目录",
++            "info": "包含 dataset_info.json 的文件夹。",
+         },
+         "ko": {
+             "label": "데이터 디렉토리",
+@@ -379,7 +387,7 @@ LOCALES = {
+             "label": "Количество",
+         },
+         "zh": {
+-            "label": "数量",
++            "label": "样本总数",
+         },
+         "ko": {
+             "label": "개수",
+@@ -396,7 +404,7 @@ LOCALES = {
+             "label": "Страница",
+         },
+         "zh": {
+-            "label": "页数",
++            "label": "页码（从 0 开始）",
+         },
+         "ko": {
+             "label": "페이지",
+@@ -464,7 +472,7 @@ LOCALES = {
+             "label": "Примеры",
+         },
+         "zh": {
+-            "label": "样例",
++            "label": "样本内容",
+         },
+         "ko": {
+             "label": "샘플",
+@@ -561,27 +569,19 @@ LOCALES = {
+             "info": "データセットごとの最大サンプル数。",
+         },
+     },
++    "training_device": {
++        "en": {"label": "Training device", "choices": [("Auto", "auto"), ("CPU", "cpu"), ("CUDA", "cuda")]},
++        "zh": {"label": "训练设备", "choices": [("自动", "auto"), ("CPU", "cpu"), ("CUDA", "cuda")]},
++        "ja": {"label": "訓練デバイス", "choices": [("自動", "auto"), ("CPU", "cpu"), ("CUDA", "cuda")]},
++        "ru": {"label": "Устройство обучения", "choices": [("Авто", "auto"), ("CPU", "cpu"), ("CUDA", "cuda")]},
++        "ko": {"label": "학습 장치", "choices": [("자동", "auto"), ("CPU", "cpu"), ("CUDA", "cuda")]},
++    },
+     "compute_type": {
+-        "en": {
+-            "label": "Compute type",
+-            "info": "Whether to use mixed precision training.",
+-        },
+-        "ru": {
+-            "label": "Тип вычислений",
+-            "info": "Использовать ли обучение смешанной точности.",
+-        },
+-        "zh": {
+-            "label": "计算类型",
+-            "info": "是否使用混合精度训练。",
+-        },
+-        "ko": {
+-            "label": "연산 유형",
+-            "info": "혼합 정밀도 훈련을 사용할지 여부.",
+-        },
+-        "ja": {
+-            "label": "計算タイプ",
+-            "info": "混合精度トレーニングを使用するかどうか。",
+-        },
++        "en": {"label": "CUDA training precision", "info": "CPU always uses FP32."},
++        "zh": {"label": "CUDA 训练精度", "info": "使用 CPU 训练时固定为 FP32。"},
++        "ja": {"label": "CUDA 学習精度", "info": "CPU では FP32 で学習します。"},
++        "ru": {"label": "Точность обучения на CUDA", "info": "На CPU используется FP32."},
++        "ko": {"label": "CUDA 학습 정밀도", "info": "CPU에서는 FP32로 학습합니다."},
+     },
+     "cutoff_len": {
+         "en": {
+@@ -593,8 +593,8 @@ LOCALES = {
+             "info": "Максимальное количество токенов во входной последовательности.",
+         },
+         "zh": {
+-            "label": "截断长度",
+-            "info": "输入序列分词后的最大长度。",
++            "label": "最大序列长度",
++            "info": "分词后保留的最大词元数。",
+         },
+         "ko": {
+             "label": "컷오프 길이",
+@@ -615,8 +615,8 @@ LOCALES = {
+             "info": "Количество образцов для обработки на каждом GPU.",
+         },
+         "zh": {
+-            "label": "批处理大小",
+-            "info": "每个 GPU 处理的样本数量。",
++            "label": "每设备批量大小",
++            "info": "每个设备单次前向计算的样本数。",
+         },
+         "ko": {
+             "label": "배치 크기",
+@@ -637,8 +637,8 @@ LOCALES = {
+             "info": "Количество шагов накопления градиента.",
+         },
+         "zh": {
+-            "label": "梯度累积",
+-            "info": "梯度累积的步数。",
++            "label": "梯度累积步数",
++            "info": "累积指定步数后更新一次参数。",
+         },
+         "ko": {
+             "label": "그레디언트 누적",
+@@ -660,7 +660,7 @@ LOCALES = {
+         },
+         "zh": {
+             "label": "验证集比例",
+-            "info": "验证集占全部样本的百分比。",
++            "info": "从训练数据中留作验证的比例，取值 0 到 1。",
+         },
+         "ko": {
+             "label": "검증 데이터셋 크기",
+@@ -681,8 +681,8 @@ LOCALES = {
+             "info": "Название планировщика скорости обучения.",
+         },
+         "zh": {
+-            "label": "学习率调节器",
+-            "info": "学习率调度器的名称。",
++            "label": "学习率调度策略",
++            "info": "控制学习率随训练步数的变化。",
+         },
+         "ko": {
+             "label": "LR 스케줄러",
+@@ -720,8 +720,8 @@ LOCALES = {
+             "info": "Количество шагов между двумя записями в журнале.",
+         },
+         "zh": {
+-            "label": "日志间隔",
+-            "info": "每两次日志输出间的更新步数。",
++            "label": "日志记录间隔",
++            "info": "每隔多少个参数更新步记录一次训练指标。",
+         },
+         "ko": {
+             "label": "로깅 스텝",
+@@ -1355,8 +1355,8 @@ LOCALES = {
+             "info": "Значение параметра бета в функции потерь.",
+         },
+         "zh": {
+-            "label": "Beta 参数",
+-            "info": "损失函数中 beta 超参数大小。",
++            "label": "偏好损失系数 β",
++            "info": "调节偏好损失的强度。",
+         },
+         "ko": {
+             "label": "베타 값",
+@@ -1377,8 +1377,8 @@ LOCALES = {
+             "info": "Вес потери SFT в итоговой потере.",
+         },
+         "zh": {
+-            "label": "Ftx gamma",
+-            "info": "损失函数中 SFT 损失的权重大小。",
++            "label": "监督微调损失权重",
++            "info": "偏好训练中额外加入的监督微调损失权重。",
+         },
+         "ko": {
+             "label": "Ftx 감마",
+@@ -1399,8 +1399,8 @@ LOCALES = {
+             "info": "Тип функции потерь.",
+         },
+         "zh": {
+-            "label": "损失类型",
+-            "info": "损失函数的类型。",
++            "label": "偏好损失函数",
++            "info": "用于直接偏好优化的目标函数。",
+         },
+         "ko": {
+             "label": "로스 유형",
+@@ -1422,7 +1422,7 @@ LOCALES = {
+         },
+         "zh": {
+             "label": "奖励模型",
+-            "info": "PPO 训练中奖励模型的适配器路径。",
++            "info": "为 PPO 选择已训练的奖励模型或适配器。",
+         },
+         "ko": {
+             "label": "리워드 모델",
+@@ -1443,8 +1443,8 @@ LOCALES = {
+             "info": "Нормализация оценок в тренировке PPO.",
+         },
+         "zh": {
+-            "label": "归一化分数",
+-            "info": "PPO 训练中归一化奖励分数。",
++            "label": "奖励分数归一化",
++            "info": "对 PPO 使用的评分进行标准化。",
+         },
+         "ko": {
+             "label": "스코어 정규화",
+@@ -2286,7 +2286,7 @@ LOCALES = {
+         },
+         "zh": {
+             "label": "输出目录",
+-            "info": "保存结果的路径。",
++            "info": "保存训练权重或评估结果的目录。",
+         },
+         "ko": {
+             "label": "출력 디렉토리",
+@@ -2307,8 +2307,8 @@ LOCALES = {
+             "info": "Путь для сохранения аргументов конфигурации.",
+         },
+         "zh": {
+-            "label": "配置路径",
+-            "info": "保存训练参数的配置文件路径。",
++            "label": "配置文件",
++            "info": "保存或载入运行参数的 YAML 文件。",
+         },
+         "ko": {
+             "label": "설정 경로",
+@@ -2320,26 +2320,11 @@ LOCALES = {
+         },
+     },
+     "device_count": {
+-        "en": {
+-            "label": "Device count",
+-            "info": "Number of devices available.",
+-        },
+-        "ru": {
+-            "label": "Количество устройств",
+-            "info": "Количество доступных устройств.",
+-        },
+-        "zh": {
+-            "label": "设备数量",
+-            "info": "当前可用的运算设备数。",
+-        },
+-        "ko": {
+-            "label": "디바이스 수",
+-            "info": "사용 가능한 디바이스 수.",
+-        },
+-        "ja": {
+-            "label": "デバイス数",
+-            "info": "現在利用可能な演算デバイス数。",
+-        },
++        "en": {"label": "Available CUDA GPUs", "info": "Number accessible to this PyTorch installation."},
++        "zh": {"label": "可用 CUDA 显卡数", "info": "当前 PyTorch 环境可使用的 NVIDIA 显卡数量。"},
++        "ja": {"label": "使用可能な CUDA GPU 数", "info": "現在の PyTorch が利用できる GPU の数。"},
++        "ru": {"label": "Доступные CUDA GPU", "info": "Число GPU, доступных этой сборке PyTorch."},
++        "ko": {"label": "사용 가능한 CUDA GPU 수", "info": "현재 PyTorch에서 사용할 수 있는 GPU 수입니다."},
+     },
+     "ds_stage": {
+         "en": {
+@@ -2351,8 +2336,8 @@ LOCALES = {
+             "info": "Этап DeepSpeed для распределенного обучения.",
+         },
+         "zh": {
+-            "label": "DeepSpeed stage",
+-            "info": "多卡训练的 DeepSpeed stage。",
++            "label": "DeepSpeed ZeRO 阶段",
++            "info": "分布式训练使用的 ZeRO 分片阶段。",
+         },
+         "ko": {
+             "label": "DeepSpeed 단계",
+@@ -2373,8 +2358,8 @@ LOCALES = {
+             "info": "включить выгрузку DeepSpeed (замедлит обучение).",
+         },
+         "zh": {
+-            "label": "使用 offload",
+-            "info": "使用 DeepSpeed offload（会减慢速度）。",
++            "label": "启用 CPU 卸载",
++            "info": "将部分训练状态转移到 CPU，以节省显存。",
+         },
+         "ko": {
+             "label": "오프로딩 활성화",
+@@ -2410,7 +2395,7 @@ LOCALES = {
+             "label": "Потери",
+         },
+         "zh": {
+-            "label": "损失",
++            "label": "训练指标曲线",
+         },
+         "ko": {
+             "label": "손실",
+@@ -2955,7 +2940,65 @@ LOCALES = {
+ }
+
+
++# A dropdown shows the localized label but returns the original value to the trainer.
++_DISPLAY_CHOICES = {
++    "lang": [
++        ("en", "English", "English"), ("ru", "Русский", "Русский"), ("zh", "简体中文", "简体中文"),
++        ("ko", "한국어", "한국어"), ("ja", "日本語", "日本語"),
++    ],
++    "hub_name": [
++        ("huggingface", "Hugging Face", "Hugging Face"), ("modelscope", "ModelScope", "魔搭 ModelScope"),
++        ("openmind", "OpenMind", "OpenMind"),
++    ],
++    "finetuning_type": [
++        ("full", "Full", "全参数微调"), ("freeze", "Freeze", "部分参数微调"),
++        ("lora", "LoRA", "LoRA"), ("oft", "OFT", "OFT"),
++    ],
++    "quantization_method": [("bnb", "bitsandbytes", "bitsandbytes"), ("hqq", "HQQ", "HQQ"), ("eetq", "EETQ", "EETQ")],
++    "rope_scaling": [
++        ("none", "None", "不启用"), ("linear", "Linear", "线性缩放"), ("dynamic", "Dynamic", "动态缩放"),
++        ("yarn", "YaRN", "YaRN"), ("llama3", "Llama 3", "Llama 3"),
++    ],
++    "booster": [
++        ("auto", "Auto", "自动"), ("flashattn2", "FlashAttention 2", "FlashAttention 2"),
++        ("unsloth", "Unsloth", "Unsloth"), ("liger_kernel", "Liger Kernel", "Liger Kernel"),
++    ],
++}
++
++for field, choices in _DISPLAY_CHOICES.items():
++    for language, props in LOCALES[field].items():
++        props["choices"] = [(zh_label if language == "zh" else default, value) for value, default, zh_label in choices]
++
++
+ ALERTS = {
++    "train_cuda_unavailable": {
++        "en": "CUDA is unavailable in this PyTorch environment. Select Auto or CPU to train here.",
++        "zh": "当前 PyTorch 无可用 CUDA。选择“自动”或“CPU”即可在本机训练。",
++        "ja": "この PyTorch 環境では CUDA を利用できません。自動または CPU を選択してください。",
++        "ru": "CUDA недоступна в этой среде PyTorch. Выберите Авто или CPU.",
++        "ko": "현재 PyTorch에서 CUDA를 사용할 수 없습니다. 자동 또는 CPU를 선택하세요.",
++    },
++    "train_auto_cpu": {
++        "en": "Auto selected CPU · FP32. No CUDA GPU is available to PyTorch.",
++        "zh": "自动选中 CPU · FP32。当前 PyTorch 无可用 CUDA 显卡。",
++        "ja": "自動選択は CPU · FP32 です。PyTorch で利用できる CUDA GPU はありません。",
++        "ru": "Авто выбрало CPU · FP32. PyTorch не обнаружил доступных GPU CUDA.",
++        "ko": "CPU · FP32가 자동 선택되었습니다. PyTorch에서 사용할 수 있는 CUDA GPU가 없습니다.",
++    },
++    "train_cpu": {
++        "en": "Training will use CPU · FP32.",
++        "zh": "本次训练将使用 CPU · FP32。",
++        "ja": "CPU · FP32 で学習します。",
++        "ru": "Для обучения будет использован CPU · FP32.",
++        "ko": "CPU · FP32로 학습합니다.",
++    },
++    "train_cuda": {
++        "en": "Training will use CUDA · {precision}.",
++        "zh": "本次训练将使用 CUDA · {precision}。",
++        "ja": "CUDA · {precision} で学習します。",
++        "ru": "Для обучения будет использована CUDA · {precision}.",
++        "ko": "CUDA · {precision}로 학습합니다.",
++    },
+     "err_conflict": {
+         "en": "A process is in running, please abort it first.",
+         "ru": "Процесс уже запущен, пожалуйста, сначала прервите его.",
+@@ -3061,12 +3104,12 @@ ALERTS = {
+         "ko": "Config 파일을 찾을 수 없습니다.",
+         "ja": "設定ファイルが見つかりません。",
+     },
+-    "warn_no_cuda": {
+-        "en": "CUDA environment was not detected.",
+-        "ru": "Среда CUDA не обнаружена.",
+-        "zh": "未检测到 CUDA 环境。",
+-        "ko": "CUDA 환경이 감지되지 않았습니다.",
+-        "ja": "CUDA 環境が検出されませんでした。",
++    "info_eval_cpu": {
++        "en": "Evaluation will run on CPU.",
++        "ru": "Оценка будет выполняться на CPU.",
++        "zh": "本次评估使用 CPU。",
++        "ko": "평가는 CPU에서 실행됩니다.",
++        "ja": "評価は CPU で実行します。",
+     },
+     "warn_output_dir_exists": {
+         "en": "Output dir already exists, will resume training from here.",
+diff --git a/src/llamafactory/webui/runner.py b/src/llamafactory/webui/runner.py
+index 9c772f5..6e33fc9 100644
+--- a/src/llamafactory/webui/runner.py
++++ b/src/llamafactory/webui/runner.py
+@@ -14,6 +14,7 @@
+
+ import json
+ import os
++import sys
+ from collections.abc import Generator
+ from copy import deepcopy
+ from subprocess import PIPE, Popen, TimeoutExpired
+@@ -38,7 +39,9 @@ from .common import (
+     save_cmd,
+ )
+ from .control import get_trainer_info
++from .dpo_bundle import apply_bundle_args, inspect_bundle
+ from .locales import ALERTS, LOCALES
++from .training_device import apply_training_device, set_worker_device, training_device_summary
+
+
+ if is_gradio_available():
+@@ -61,6 +64,7 @@ class Runner:
+         """ Resume """
+         self.trainer: Popen | None = None
+         self.do_train = True
++        self.device_summary = ""
+         self.running_data: dict[Component, Any] = None
+         """ State """
+         self.aborted = False
+@@ -97,7 +101,8 @@ class Runner:
+                 return ALERTS["err_no_output_dir"][lang]
+
+             try:
+-                json.loads(get("train.extra_args"))
++                if not isinstance(json.loads(get("train.extra_args")), dict):
++                    return ALERTS["err_json_schema"][lang]
+             except json.JSONDecodeError:
+                 return ALERTS["err_json_schema"][lang]
+
+@@ -108,8 +113,8 @@ class Runner:
+             if not get("eval.output_dir"):
+                 return ALERTS["err_no_output_dir"][lang]
+
+-        if not from_preview and not is_accelerator_available():
+-            gr.Warning(ALERTS["warn_no_cuda"][lang])
++        if not do_train and not from_preview and not is_accelerator_available():
++            gr.Info(ALERTS["info_eval_cpu"][lang])
+
+         return ""
+
+@@ -176,7 +181,11 @@ class Runner:
+             ddp_timeout=180000000,
+             include_num_input_tokens_seen=True,
+         )
+-        args.update(json.loads(get("train.extra_args")))
++        extra = json.loads(get("train.extra_args"))
++        if any(k in extra and extra[k] != args[k] for k in ("dataset", "dataset_dir", "stage")):
++            if inspect_bundle(args["dataset_dir"]):
++                raise ValueError("请移除额外参数中覆盖训练包目录、分集或训练方式的设置。")
++        args.update(extra)
+
+         # checkpoints
+         if get("top.checkpoint_path"):
+@@ -223,7 +232,7 @@ class Runner:
+                     [get_save_dir(model_name, finetuning_type, adapter) for adapter in get("train.reward_model")]
+                 )
+             else:
+-                args["reward_model"] = get_save_dir(model_name, finetuning_type, get("train.reward_model"))
++                args["reward_model"] = get_save_dir(model_name, finetuning_type, get("train.reward_model")[0])
+
+             args["reward_model_type"] = "lora" if finetuning_type == "lora" else "full"
+             args["ppo_score_norm"] = get("train.ppo_score_norm")
+@@ -287,6 +296,8 @@ class Runner:
+             ds_offload = "offload_" if get("train.ds_offload") else ""
+             args["deepspeed"] = os.path.join(DEFAULT_CACHE_DIR, f"ds_z{ds_stage}_{ds_offload}config.json")
+
++        apply_bundle_args(args)
++        apply_training_device(args, data.get(self.manager.get_elem_by_id("train.training_device"), "auto"))
+         return args
+
+     def _parse_eval_args(self, data: dict["Component", Any]) -> dict[str, Any]:
+@@ -351,8 +362,14 @@ class Runner:
+             gr.Warning(error)
+             yield {output_box: error}
+         else:
+-            args = self._parse_train_args(data) if do_train else self._parse_eval_args(data)
+-            yield {output_box: gen_cmd(args)}
++            try:
++                args = self._parse_train_args(data) if do_train else self._parse_eval_args(data)
++            except ValueError as exc:
++                gr.Warning(str(exc))
++                yield {output_box: str(exc)}
++                return
++            prefix = training_device_summary(args) + "\n\n" if do_train else ""
++            yield {output_box: prefix + gen_cmd(args)}
+
+     def _launch(self, data: dict["Component", Any], do_train: bool) -> Generator[dict["Component", Any], None, None]:
+         r"""Start the training process."""
+@@ -362,20 +379,35 @@ class Runner:
+             gr.Warning(error)
+             yield {output_box: error}
+         else:
++            try:
++                args = self._parse_train_args(data) if do_train else self._parse_eval_args(data)
++            except ValueError as exc:
++                gr.Warning(str(exc))
++                yield {output_box: str(exc)}
++                return
+             self.do_train, self.running_data = do_train, data
+-            args = self._parse_train_args(data) if do_train else self._parse_eval_args(data)
++            self.device_summary = training_device_summary(args) + "\n\n" if do_train else ""
+
+             os.makedirs(args["output_dir"], exist_ok=True)
+             save_args(os.path.join(args["output_dir"], LLAMABOARD_CONFIG), self._build_config_dict(data))
+
+             env = deepcopy(os.environ)
++            if do_train:
++                set_worker_device(env, args)
++            # This release uses the legacy TRL API only for the PPO worker.
++            ppo_packages = env.get("KONGMING_PPO_PACKAGES")
++            if args.get("stage") == "ppo" and ppo_packages:
++                env["PYTHONPATH"] = os.pathsep.join(filter(None, [ppo_packages, env.get("PYTHONPATH")]))
++                env["DISABLE_VERSION_CHECK"] = "1"
++            env["PYTHONIOENCODING"] = "utf-8"
+             env["LLAMABOARD_ENABLED"] = "1"
+             env["LLAMABOARD_WORKDIR"] = args["output_dir"]
+             if args.get("deepspeed", None) is not None:
+                 env["FORCE_TORCHRUN"] = "1"
+
+             # NOTE: DO NOT USE shell=True to avoid security risk
+-            self.trainer = Popen(["llamafactory-cli", "train", save_cmd(args)], env=env, stderr=PIPE, text=True)
++            self.trainer = Popen([sys.executable, "-m", "llamafactory.cli", "train", save_cmd(args)],
++                                 env=env, stderr=PIPE, text=True, encoding="utf-8", errors="replace")
+             yield from self.monitor()
+
+     def _build_config_dict(self, data: dict["Component", Any]) -> dict[str, Any]:
+@@ -413,7 +445,7 @@ class Runner:
+
+         output_box = self.manager.get_elem_by_id("{}.output_box".format("train" if self.do_train else "eval"))
+         progress_bar = self.manager.get_elem_by_id("{}.progress_bar".format("train" if self.do_train else "eval"))
+-        loss_viewer = self.manager.get_elem_by_id("train.loss_viewer") if self.do_train else None
++        chart_source = self.manager.get_elem_by_id("train.chart_source") if self.do_train else None
+         swanlab_link = self.manager.get_elem_by_id("train.swanlab_link") if self.do_train else None
+
+         running_log = ""
+@@ -425,13 +457,13 @@ class Runner:
+                     progress_bar: gr.Slider(visible=False),
+                 }
+             else:
+-                running_log, running_progress, running_info = get_trainer_info(lang, output_path, self.do_train)
++                running_log, running_progress, running_info = get_trainer_info(lang, output_path, self.do_train, include_plot=False)
+                 return_dict = {
+-                    output_box: running_log,
++                    output_box: self.device_summary + running_log,
+                     progress_bar: running_progress,
+                 }
+-                if "loss_viewer" in running_info:
+-                    return_dict[loss_viewer] = running_info["loss_viewer"]
++                if "chart_source" in running_info:
++                    return_dict[chart_source] = running_info["chart_source"]
+
+                 if "swanlab_link" in running_info:
+                     return_dict[swanlab_link] = running_info["swanlab_link"]
+@@ -444,6 +476,7 @@ class Runner:
+             except TimeoutExpired:
+                 continue
+
++        running_log, _, final_info = get_trainer_info(lang, output_path, self.do_train, include_plot=False)
+         if return_code == 0 or self.aborted:
+             finish_info = ALERTS["info_finished"][lang]
+             if self.do_train:
+@@ -456,7 +489,9 @@ class Runner:
+             finish_log = ALERTS["err_failed"][lang] + f" Exit code: {return_code}\n\n```\n{stderr}\n```\n"
+
+         self._finalize(lang, finish_info)
+-        return_dict = {output_box: finish_log, progress_bar: gr.Slider(visible=False)}
++        return_dict = {output_box: self.device_summary + finish_log, progress_bar: gr.Slider(visible=False)}
++        if "chart_source" in final_info:
++            return_dict[chart_source] = final_info["chart_source"]
+         yield return_dict
+
+     def save_args(self, data):
